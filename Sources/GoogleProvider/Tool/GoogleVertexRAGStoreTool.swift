@@ -19,22 +19,23 @@ private let googleVertexRAGStoreInputSchema = FlexibleSchema(
     jsonSchema(
         .object([
             "type": .string("object"),
-            "properties": .object([
-                "ragCorpus": .object(["type": .string("string")]),
-                "topK": .object(["type": .string("number")]),
-            ]),
-            "required": .array([.string("ragCorpus")]),
+            "properties": .object([:]),
             "additionalProperties": .bool(false),
         ])
     )
 )
 
-public let googleVertexRAGStoreToolFactory = createProviderToolFactory(
+public let googleVertexRAGStoreToolFactory = createProviderExecutedToolFactory(
     id: "google.vertex_rag_store",
     name: "vertex_rag_store",
-    inputSchema: googleVertexRAGStoreInputSchema
+    inputSchema: googleVertexRAGStoreInputSchema,
+    outputSchema: FlexibleSchema(jsonSchema(.object([
+        "type": .string("object"),
+        "properties": .object([:]),
+        "additionalProperties": .bool(false),
+    ])))
 ) { (args: GoogleVertexRAGStoreArgs) in
-    var options = ProviderToolFactoryOptions(args: [
+    var options = ProviderExecutedToolFactoryOptions(args: [
         "ragCorpus": .string(args.ragCorpus),
     ])
     if let topK = args.topK {

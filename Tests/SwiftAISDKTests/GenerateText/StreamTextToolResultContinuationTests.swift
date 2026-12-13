@@ -12,7 +12,7 @@ struct StreamTextToolResultContinuationTests {
         func values() -> [String] { names }
     }
 
-    private let usage = LanguageModelV3Usage(
+    private let usage = LanguageModelV4Usage(
         inputTokens: .init(total: 2), outputTokens: .init(total: 2)
     )
 
@@ -26,16 +26,16 @@ struct StreamTextToolResultContinuationTests {
     private func toolStep(
         id: String,
         name: String,
-        reason: LanguageModelV3FinishReason.Unified = .stop
-    ) -> LanguageModelV3StreamResult {
+        reason: LanguageModelV4FinishReason.Unified = .stop
+    ) -> LanguageModelV4StreamResult {
         stream([
             .streamStart(warnings: []),
-            .toolCall(LanguageModelV3ToolCall(
+            .toolCall(LanguageModelV4ToolCall(
                 toolCallId: id, toolName: name, input: "{}",
                 providerExecuted: false, providerMetadata: nil
             )),
             .finish(
-                finishReason: LanguageModelV3FinishReason(
+                finishReason: LanguageModelV4FinishReason(
                     unified: reason, raw: reason == .toolCalls ? "tool_calls" : "stop"
                 ),
                 usage: usage, providerMetadata: nil
@@ -43,27 +43,27 @@ struct StreamTextToolResultContinuationTests {
         ])
     }
 
-    private func answerStep(_ text: String) -> LanguageModelV3StreamResult {
+    private func answerStep(_ text: String) -> LanguageModelV4StreamResult {
         stream([
             .streamStart(warnings: []),
             .textStart(id: "answer", providerMetadata: nil),
             .textDelta(id: "answer", delta: text, providerMetadata: nil),
             .textEnd(id: "answer", providerMetadata: nil),
             .finish(
-                finishReason: LanguageModelV3FinishReason(unified: .stop, raw: "stop"),
+                finishReason: LanguageModelV4FinishReason(unified: .stop, raw: "stop"),
                 usage: usage, providerMetadata: nil
             )
         ])
     }
 
-    private func stream(_ parts: [LanguageModelV3StreamPart]) -> LanguageModelV3StreamResult {
-        LanguageModelV3StreamResult(stream: AsyncThrowingStream { continuation in
+    private func stream(_ parts: [LanguageModelV4StreamPart]) -> LanguageModelV4StreamResult {
+        LanguageModelV4StreamResult(stream: AsyncThrowingStream { continuation in
             for part in parts { continuation.yield(part) }
             continuation.finish()
         })
     }
 
-    private func toolResultIDs(_ prompt: LanguageModelV3Prompt) -> [String] {
+    private func toolResultIDs(_ prompt: LanguageModelV4Prompt) -> [String] {
         prompt.flatMap { message -> [String] in
             guard case .tool(let content, _) = message else { return [] }
             return content.compactMap { part in
@@ -75,11 +75,11 @@ struct StreamTextToolResultContinuationTests {
 
     @Test(
         "Completed client tools reach subsequent model steps with original result identities",
-        arguments: [LanguageModelV3FinishReason.Unified.stop, .toolCalls]
+        arguments: [LanguageModelV4FinishReason.Unified.stop, .toolCalls]
     )
-    func twoToolConversation(reason: LanguageModelV3FinishReason.Unified) async throws {
+    func twoToolConversation(reason: LanguageModelV4FinishReason.Unified) async throws {
         let calls = Calls()
-        let model = MockLanguageModelV3(doStream: .array([
+        let model = MockLanguageModelV4(doStream: .array([
             toolStep(id: "search-call", name: "search", reason: reason),
             toolStep(id: "reference-call", name: "resolve", reason: reason),
             answerStep("English and עברית with the resolved source")
@@ -94,9 +94,8 @@ struct StreamTextToolResultContinuationTests {
                 return .value(JSONValue.string("original-reference-result"))
             })
         ]
-        let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
-            model: .v3(model), prompt: "Search, resolve the source, and answer.",
-            tools: tools, stopWhen: [stepCountIs(4)]
+        let result: DefaultStreamTextResult<String, String> = try streamText(
+            model: model, tools: tools, prompt: "Search, resolve the source, and answer.", stopWhen: [isStepCount(4)]
         )
 
         let text = try await convertReadableStreamToArray(result.textStream)
@@ -117,7 +116,7 @@ struct StreamTextToolResultContinuationTests {
 
     @Test("An explicit one-step budget still stops after a completed client tool")
     func budgetStopsContinuation() async throws {
-        let model = MockLanguageModelV3(doStream: .array([
+        let model = MockLanguageModelV4(doStream: .array([
             toolStep(id: "bounded-call", name: "search"),
             answerStep("must not be requested")
         ]))
@@ -126,9 +125,9 @@ struct StreamTextToolResultContinuationTests {
                 .value(JSONValue.string("completed"))
             })
         ]
-        let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
-            model: .v3(model), prompt: "Search once.", tools: tools,
-            stopWhen: [stepCountIs(1)]
+        let result: DefaultStreamTextResult<String, String> = try streamText(
+            model: model, tools: tools, prompt: "Search once.",
+            stopWhen: [isStepCount(1)]
         )
         _ = try await convertReadableStreamToArray(result.fullStream)
         #expect(try await result.steps.count == 1)
@@ -137,14 +136,13 @@ struct StreamTextToolResultContinuationTests {
 
     @Test("An unresolved client tool does not authorize another model step")
     func missingToolOutputStopsContinuation() async throws {
-        let model = MockLanguageModelV3(doStream: .array([
+        let model = MockLanguageModelV4(doStream: .array([
             toolStep(id: "pending-call", name: "search"),
             answerStep("must not be requested")
         ]))
-        let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
-            model: .v3(model), prompt: "Search.",
-            tools: ["search": tool(inputSchema: schema)],
-            stopWhen: [stepCountIs(4)]
+        let result: DefaultStreamTextResult<String, String> = try streamText(
+            model: model, tools: ["search": tool(inputSchema: schema)], prompt: "Search.",
+            stopWhen: [isStepCount(4)]
         )
         _ = try await convertReadableStreamToArray(result.fullStream)
         let steps = try await result.steps
@@ -156,11 +154,11 @@ struct StreamTextToolResultContinuationTests {
     @Test("Text completion neither requests another step nor evaluates tool-loop stop conditions")
     func textCompletionStopsNormally() async throws {
         let calls = Calls()
-        let model = MockLanguageModelV3(doStream: .array([
+        let model = MockLanguageModelV4(doStream: .array([
             answerStep("complete"), answerStep("must not be requested")
         ]))
-        let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
-            model: .v3(model), prompt: "Answer.",
+        let result: DefaultStreamTextResult<String, String> = try streamText(
+            model: model, prompt: "Answer.",
             stopWhen: [{ _ in
                 await calls.record("stop-condition")
                 return false
@@ -175,7 +173,7 @@ struct StreamTextToolResultContinuationTests {
     func toolErrorContinuesWithoutReexecution() async throws {
         enum ExpectedError: Error { case lookupFailed }
         let calls = Calls()
-        let model = MockLanguageModelV3(doStream: .array([
+        let model = MockLanguageModelV4(doStream: .array([
             toolStep(id: "failed-call", name: "search"),
             answerStep("The lookup failed.")
         ]))
@@ -185,15 +183,15 @@ struct StreamTextToolResultContinuationTests {
                 throw ExpectedError.lookupFailed
             })
         ]
-        let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
-            model: .v3(model), prompt: "Search.", tools: tools,
-            stopWhen: [stepCountIs(3)]
+        let result: DefaultStreamTextResult<String, String> = try streamText(
+            model: model, tools: tools, prompt: "Search.",
+            stopWhen: [isStepCount(3)]
         )
         #expect(try await convertReadableStreamToArray(result.textStream) == ["The lookup failed."])
         #expect(await calls.values() == ["search"])
         let steps = try await result.steps
         #expect(steps.count == 2)
-        #expect(steps.first?.toolErrors.count == 1)
+        #expect(steps.first?.content.filter { if case .toolError = $0 { return true }; return false }.count == 1)
         let requests = model.doStreamCalls
         try #require(requests.count == 2)
         #expect(toolResultIDs(requests[1].prompt) == ["failed-call"])

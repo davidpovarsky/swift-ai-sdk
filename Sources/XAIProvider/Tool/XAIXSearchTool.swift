@@ -47,7 +47,7 @@ public let xaiXSearchArgsSchema = FlexibleSchema(
                 }
 
                 func parseStringArray(_ key: String, max: Int) -> Result<[String]?, TypeValidationError> {
-                    guard let raw = dict[key], raw != .null else { return .success(nil) }
+                    guard let raw = dict[key] else { return .success(nil) }
                     guard case .array(let values) = raw else {
                         let error = SchemaValidationIssuesError(vendor: "xai", issues: "\(key) must be an array of strings")
                         return .failure(TypeValidationError.wrap(value: raw, cause: error))
@@ -68,7 +68,7 @@ public let xaiXSearchArgsSchema = FlexibleSchema(
                 }
 
                 let allowedXHandles: [String]?
-                switch parseStringArray("allowedXHandles", max: 10) {
+                switch parseStringArray("allowedXHandles", max: 20) {
                 case .success(let value):
                     allowedXHandles = value
                 case .failure(let error):
@@ -76,7 +76,7 @@ public let xaiXSearchArgsSchema = FlexibleSchema(
                 }
 
                 let excludedXHandles: [String]?
-                switch parseStringArray("excludedXHandles", max: 10) {
+                switch parseStringArray("excludedXHandles", max: 20) {
                 case .success(let value):
                     excludedXHandles = value
                 case .failure(let error):
@@ -84,7 +84,7 @@ public let xaiXSearchArgsSchema = FlexibleSchema(
                 }
 
                 func parseOptionalString(_ key: String) -> Result<String?, TypeValidationError> {
-                    guard let raw = dict[key], raw != .null else { return .success(nil) }
+                    guard let raw = dict[key] else { return .success(nil) }
                     guard case .string(let value) = raw else {
                         let error = SchemaValidationIssuesError(vendor: "xai", issues: "\(key) must be a string")
                         return .failure(TypeValidationError.wrap(value: raw, cause: error))
@@ -109,7 +109,7 @@ public let xaiXSearchArgsSchema = FlexibleSchema(
                 }
 
                 func parseOptionalBool(_ key: String) -> Result<Bool?, TypeValidationError> {
-                    guard let raw = dict[key], raw != .null else { return .success(nil) }
+                    guard let raw = dict[key] else { return .success(nil) }
                     guard case .bool(let value) = raw else {
                         let error = SchemaValidationIssuesError(vendor: "xai", issues: "\(key) must be a boolean")
                         return .failure(TypeValidationError.wrap(value: raw, cause: error))
@@ -148,12 +148,6 @@ public let xaiXSearchArgsSchema = FlexibleSchema(
     )
 )
 
-private let emptyObjectJSONSchema: JSONValue = .object([
-    "type": .string("object"),
-    "additionalProperties": .bool(false),
-    "properties": .object([:])
-])
-
 private let xSearchOutputJSONSchema: JSONValue = .object([
     "type": .string("object"),
     "required": .array([.string("query"), .string("posts")]),
@@ -177,13 +171,13 @@ private let xSearchOutputJSONSchema: JSONValue = .object([
     ])
 ])
 
-public let xaiXSearchToolFactory = createProviderToolFactoryWithOutputSchema(
+public let xaiXSearchToolFactory = createProviderExecutedToolFactory(
     id: "xai.x_search",
     name: "x_search",
-    inputSchema: FlexibleSchema(jsonSchema(emptyObjectJSONSchema)),
+    inputSchema: hostedToolInputSchema,
     outputSchema: FlexibleSchema(jsonSchema(xSearchOutputJSONSchema))
 ) { (args: XAIXSearchArgs) in
-    var options = ProviderToolFactoryWithOutputSchemaOptions()
+    var options = ProviderExecutedToolFactoryOptions()
 
     var payload: [String: JSONValue] = [:]
     if let allowed = args.allowedXHandles {

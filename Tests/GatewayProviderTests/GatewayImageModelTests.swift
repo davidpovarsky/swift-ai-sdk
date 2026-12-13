@@ -65,7 +65,7 @@ struct GatewayImageModelTests {
         let model = makeModel(fetch: fetch)
         #expect(model.modelId == "google/imagen-4.0-generate-001")
         #expect(model.provider == "gateway")
-        #expect(model.specificationVersion == "v3")
+        #expect(model.specificationVersion == "v4")
 
         guard case .value(let max) = model.maxImagesPerCall else {
             Issue.record("Expected fixed maxImagesPerCall")
@@ -83,6 +83,7 @@ struct GatewayImageModelTests {
 
         let responseBody: [String: Any] = [
             "images": ["base64-image-1"],
+            "isRetryable": false,
             "usage": [
                 "inputTokens": 27,
                 "outputTokens": 6240,
@@ -126,7 +127,7 @@ struct GatewayImageModelTests {
         let headers = normalizedHeaders(request)
         #expect(headers["authorization"] == "Bearer test-token")
         #expect(headers["custom-header"] == "test-value")
-        #expect(headers["ai-image-model-specification-version"] == "3")
+        #expect(headers["ai-image-model-specification-version"] == "4")
         #expect(headers["ai-model-id"] == "google/imagen-4.0-generate-001")
         for (key, value) in o11yHeaders {
             #expect(headers[key] == value)
@@ -151,13 +152,14 @@ struct GatewayImageModelTests {
             return
         }
         #expect(images == ["base64-image-1"])
+        #expect(result.isRetryable == false)
         #expect(result.warnings == [])
 
         #expect(result.response.modelId == "google/imagen-4.0-generate-001")
         #expect(result.response.headers?["content-type"] == "application/json")
         #expect(result.response.headers?["x-test"] == "1")
 
-        #expect(result.usage == ImageModelV3Usage(inputTokens: 27, outputTokens: 6240, totalTokens: 6267))
+        #expect(result.usage == ImageModelV4Usage(inputTokens: 27, outputTokens: 6240, totalTokens: 6267))
     }
 
     @Test("doGenerate omits optional parameters when not provided (but includes empty providerOptions)")
@@ -196,7 +198,7 @@ struct GatewayImageModelTests {
         #expect(json["mask"] == nil)
     }
 
-    @Test("doGenerate encodes ImageModelV3File binary data to base64 strings and preserves providerOptions")
+    @Test("doGenerate encodes ImageModelV4File binary data to base64 strings and preserves providerOptions")
     func doGenerateEncodesFiles() async throws {
         let capture = RequestCapture()
 
@@ -213,7 +215,6 @@ struct GatewayImageModelTests {
         _ = try await model.doGenerate(options: .init(
             prompt: "Test prompt",
             n: 1,
-            providerOptions: [:],
             files: [
                 .file(
                     mediaType: "image/png",
@@ -227,7 +228,8 @@ struct GatewayImageModelTests {
                 ),
                 .url(url: "https://example.com/image.png", providerOptions: nil),
             ],
-            mask: .file(mediaType: "image/png", data: .binary(binary), providerOptions: nil)
+            mask: .file(mediaType: "image/png", data: .binary(binary), providerOptions: nil),
+            providerOptions: [:]
         ))
 
         guard let request = await capture.current(),
@@ -261,7 +263,7 @@ struct GatewayImageModelTests {
         #expect(mask["data"] as? String == expectedBase64)
     }
 
-    @Test("doGenerate converts gateway providerMetadata into ImageModelV3ProviderMetadataValue")
+    @Test("doGenerate converts gateway providerMetadata into ImageModelV4ProviderMetadataValue")
     func doGenerateProviderMetadataConversion() async throws {
         let responseBody: [String: Any] = [
             "images": ["base64-1"],
@@ -269,7 +271,7 @@ struct GatewayImageModelTests {
                 "vertex": [
                     "images": [
                         ["revisedPrompt": "Revised prompt 1"],
-                        ["revisedPrompt": "Revised prompt 2"],
+                        NSNull(),
                     ],
                 ],
                 "gateway": [
@@ -285,8 +287,10 @@ struct GatewayImageModelTests {
             return FetchResponse(body: .data(responseData), urlResponse: httpResponse)
         }
 
-        let model = makeModel(fetch: fetch)
+        let model = createGateway(settings: .init(apiKey: "key", fetch: fetch)).image(modelId: "google/imagen-4.0-generate-001")
         let result = try await model.doGenerate(options: .init(prompt: "Test", n: 1, providerOptions: [:]))
+        guard case .base64(let images) = result.images else { Issue.record("Expected base64 images"); return }
+        #expect(images == ["base64-1"])
 
         guard let metadata = result.providerMetadata else {
             Issue.record("Expected providerMetadata")
@@ -298,6 +302,7 @@ struct GatewayImageModelTests {
 
         let vertex = try #require(metadata["vertex"])
         #expect(vertex.images.count == 2)
+        #expect(vertex.images[1] == .null)
         if case .object(let first) = vertex.images[0] {
             #expect(first["revisedPrompt"] == .string("Revised prompt 1"))
         } else {
@@ -311,6 +316,22 @@ struct GatewayImageModelTests {
             #expect(additional["routing"] != nil)
         } else {
             Issue.record("Expected gateway.additionalData object")
+        }
+    }
+
+    @Test("invalid image metadata is rejected at the response boundary")
+    func malformedImageMetadata() async throws {
+        let body: JSONValue = ["images": ["AQ=="], "providerMetadata": ["vertex": ["images": "not-an-array"]]]
+        let data = try JSONEncoder().encode(body)
+        let model = makeModel(fetch: { request in
+            FetchResponse(body: .data(data), urlResponse: try httpResponse(for: request, headers: ["Content-Type": "application/json"]))
+        })
+        do {
+            _ = try await model.doGenerate(options: .init(prompt: "Test", n: 1))
+            Issue.record("Expected invalid metadata failure")
+        } catch let error as GatewayResponseError {
+            #expect(error.statusCode == 200)
+            #expect(error.isRetryable == false)
         }
     }
 

@@ -5,7 +5,7 @@ import Foundation
 
  Port of `@ai-sdk/provider/src/transcription-model/v4/transcription-model-v4.ts`.
  */
-public protocol TranscriptionModelV4: Sendable {
+public protocol TranscriptionModelV4: TranscriptionModelConvertible {
     var specificationVersion: String { get }
     var provider: String { get }
     var modelId: String { get }
@@ -22,23 +22,14 @@ extension TranscriptionModelV4 {
     }
 }
 
-/**
- Streaming capability for legacy transcription models adapted through V4.
-
- Swift protocols do not support TypeScript-style optional methods on V3
- models. This capability lets a legacy concrete model expose the upstream V4
- `doStream` contract while still satisfying a legacy provider surface.
- */
-public protocol TranscriptionModelV4Streaming: Sendable {
-    func doStream(options: TranscriptionModelV4StreamOptions) async throws -> TranscriptionModelV4StreamResult
-}
-
 public struct TranscriptionModelV4Result: Sendable {
     public let text: String
     public let segments: [Segment]
     public let language: String?
     public let durationInSeconds: Double?
     public let warnings: [SharedV4Warning]
+    /// Usage information reported by the provider, in its native JSON shape.
+    public let usage: JSONObject?
     public let request: RequestInfo?
     public let response: ResponseInfo
     public let providerMetadata: [String: JSONObject]?
@@ -49,6 +40,7 @@ public struct TranscriptionModelV4Result: Sendable {
         language: String? = nil,
         durationInSeconds: Double? = nil,
         warnings: [SharedV4Warning] = [],
+        usage: JSONObject? = nil,
         request: RequestInfo? = nil,
         response: ResponseInfo,
         providerMetadata: [String: JSONObject]? = nil
@@ -58,6 +50,7 @@ public struct TranscriptionModelV4Result: Sendable {
         self.language = language
         self.durationInSeconds = durationInSeconds
         self.warnings = warnings
+        self.usage = usage
         self.request = request
         self.response = response
         self.providerMetadata = providerMetadata

@@ -16,7 +16,7 @@ The Mistral provider is available in the `MistralProvider` module. Add it to you
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/teunlao/swift-ai-sdk", from: "0.19.0")
+    .package(url: "https://github.com/teunlao/swift-ai-sdk", from: "0.20.0")
 ],
 targets: [
     .target(
@@ -40,12 +40,12 @@ import MistralProvider
 let model = mistral("mistral-large-latest")
 ```
 
-If you need a customized setup, you can use `createMistralProvider` to create a provider instance with your settings:
+If you need a customized setup, you can use `createMistral` to create a provider instance with your settings:
 
 ```swift
 import MistralProvider
 
-let customMistral = createMistralProvider(
+let customMistral = createMistral(
   settings: MistralProviderSettings(
     baseURL: "https://custom.api.com/v1",
     apiKey: "your-api-key"
@@ -89,10 +89,12 @@ import MistralProvider
 let result = try await generateText(
   model: mistral("mistral-large-latest"),
   prompt: "Write a vegetarian lasagna recipe for 4 people.",
-  providerOptions: MistralChatOptions(
-    safePrompt: true,              // optional safety prompt injection
-    parallelToolCalls: false        // disable parallel tool calls
-  )
+  providerOptions: [
+    "mistral": [
+      "safePrompt": .bool(true),
+      "parallelToolCalls": .bool(false)
+    ]
+  ]
 )
 ```
 
@@ -143,21 +145,20 @@ import Foundation
 let result = try await generateText(
   model: mistral("mistral-small-latest"),
   messages: [
-    .user(
-      content: [
-        .text(.init(text: "What is an embedding model according to this document?")),
-        .file(.init(
-          data: .url(URL(string: "https://github.com/vercel/ai/blob/main/examples/ai-core/data/ai.pdf?raw=true")!),
-          mediaType: "application/pdf"
-        ))
-      ],
-      providerOptions: nil
-    )
+    .user(UserModelMessage(content: .parts([
+      .text(TextPart(text: "What is an embedding model according to this document?")),
+      .file(FilePart(
+        data: .url(URL(string: "https://github.com/vercel/ai/blob/main/examples/ai-core/data/ai.pdf?raw=true")!),
+        mediaType: "application/pdf"
+      ))
+    ])))
   ],
-  providerOptions: MistralChatOptions(
-    documentImageLimit: 8,
-    documentPageLimit: 64
-  )
+  providerOptions: [
+    "mistral": [
+      "documentImageLimit": .number(8),
+      "documentPageLimit": .number(64)
+    ]
+  ]
 )
 ```
 
@@ -177,7 +178,7 @@ import MistralProvider
 let result = try await generateText(
   model: wrapLanguageModel(
     model: mistral("magistral-small-2506"),
-    middleware: extractReasoningMiddleware(tagName: "think")
+    middleware: extractReasoningMiddleware(options: .init(tagName: "think"))
   ),
   prompt: "What is 15 * 24?"
 )
@@ -225,8 +226,8 @@ struct Recipe: Codable {
 let result = try await generateObject(
   model: mistral("mistral-large-latest"),
   schema: Recipe.self,
-  schemaName: "recipe",
-  prompt: "Generate a simple pasta recipe."
+  prompt: "Generate a simple pasta recipe.",
+  schemaName: "recipe"
 )
 
 print(result.object)
@@ -251,11 +252,9 @@ struct ShoppingList: Codable {
 let result = try await generateObject(
   model: mistral("mistral-large-latest"),
   schema: ShoppingList.self,
-  schemaName: "shopping_list",
   prompt: "Generate a small shopping list.",
-  providerOptions: MistralChatOptions(
-    strictJsonSchema: true  // reject outputs that don't strictly match the schema
-  )
+  schemaName: "shopping_list",
+  providerOptions: ["mistral": ["strictJsonSchema": .bool(true)]]
 )
 ```
 
@@ -288,10 +287,10 @@ let result = try await generateObject(
 ## Embedding Models
 
 You can create models that call the [Mistral embeddings API](https://docs.mistral.ai/api/#operation/createEmbedding)
-using the `.textEmbedding()` factory method.
+using the `.embedding()` factory method.
 
 ```swift
-let model = mistral.textEmbedding("mistral-embed")
+let model = mistral.embedding("mistral-embed")
 ```
 
 You can use Mistral embedding models to generate embeddings with the `embed` function:
@@ -301,7 +300,7 @@ import SwiftAISDK
 import MistralProvider
 
 let result = try await embed(
-  model: mistral.textEmbedding("mistral-embed"),
+  model: mistral.embedding("mistral-embed"),
   value: "sunny day at the beach"
 )
 let embedding = result.embedding

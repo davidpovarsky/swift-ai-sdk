@@ -3,6 +3,8 @@ import AISDKProvider
 import AISDKProviderUtils
 import OpenAICompatibleProvider
 
+public typealias TogetherAIErrorData = OpenAICompatibleErrorData
+
 //===----------------------------------------------------------------------===//
 //=== Upstream Reference ====================================================//
 //===----------------------------------------------------------------------===//
@@ -29,59 +31,29 @@ public struct TogetherAIProviderSettings: Sendable {
     }
 }
 
-private func defaultTogetherAIFetchFunction() -> FetchFunction {
-    { request in
-        let session = URLSession.shared
-
-        if #available(macOS 12.0, iOS 15.0, tvOS 15.0, watchOS 8.0, *) {
-            let (bytes, response) = try await session.bytes(for: request)
-            let stream = AsyncThrowingStream<Data, Error> { continuation in
-                Task {
-                    var buffer = Data()
-                    buffer.reserveCapacity(16_384)
-
-                    do {
-                        for try await byte in bytes {
-                            buffer.append(byte)
-
-                            if buffer.count >= 16_384 {
-                                continuation.yield(buffer)
-                                buffer.removeAll(keepingCapacity: true)
-                            }
-                        }
-
-                        if !buffer.isEmpty {
-                            continuation.yield(buffer)
-                        }
-
-                        continuation.finish()
-                    } catch {
-                        continuation.finish(throwing: error)
-                    }
-                }
-            }
-
-            return FetchResponse(body: .stream(stream), urlResponse: response)
-        } else {
-            let (data, response) = try await session.data(for: request)
-            return FetchResponse(body: .data(data), urlResponse: response)
-        }
+private func deprecatedTogetherAIKey() -> String? {
+    let environment = ProcessInfo.processInfo.environment
+    guard environment["TOGETHER_API_KEY"] == nil else { return nil }
+    let key = environment["TOGETHER_AI_API_KEY"]
+    if key != nil {
+        FileHandle.standardError.write(Data("TOGETHER_AI_API_KEY is deprecated and will be removed in a future release. Please use TOGETHER_API_KEY instead.\n".utf8))
     }
+    return key
 }
 
 private func createTogetherAIAuthFetch(
     apiKey: String?,
     customFetch: FetchFunction?
 ) -> FetchFunction {
-    let baseFetch = customFetch ?? defaultTogetherAIFetchFunction()
+    let baseFetch = customFetch ?? defaultFetchFunction()
 
     return { request in
         var modified = request
         var headers = modified.allHTTPHeaderFields ?? [:]
 
         let resolved = try loadAPIKey(
-            apiKey: apiKey,
-            environmentVariableName: "TOGETHER_AI_API_KEY",
+            apiKey: apiKey ?? deprecatedTogetherAIKey(),
+            environmentVariableName: "TOGETHER_API_KEY",
             description: "TogetherAI"
         )
 
@@ -95,7 +67,7 @@ private func createTogetherAIAuthFetch(
     }
 }
 
-public final class TogetherAIProvider: ProviderV3 {
+public final class TogetherAIProvider: ProviderV4 {
     private let chatFactory: @Sendable (TogetherAIChatModelId) -> OpenAICompatibleChatLanguageModel
     private let completionFactory: @Sendable (TogetherAICompletionModelId) -> OpenAICompatibleCompletionLanguageModel
     private let embeddingFactory: @Sendable (TogetherAIEmbeddingModelId) -> OpenAICompatibleEmbeddingModel
@@ -116,31 +88,31 @@ public final class TogetherAIProvider: ProviderV3 {
         self.rerankingFactory = rerankingFactory
     }
 
-    public func languageModel(modelId: String) throws -> any LanguageModelV3 {
+    public func languageModel(modelId: String) throws -> any LanguageModelV4 {
         chatFactory(TogetherAIChatModelId(rawValue: modelId))
     }
 
-    public func chatModel(modelId: String) throws -> any LanguageModelV3 {
+    public func chatModel(modelId: String) throws -> any LanguageModelV4 {
         try languageModel(modelId: modelId)
     }
 
-    public func completionModel(modelId: String) throws -> any LanguageModelV3 {
+    public func completionModel(modelId: String) throws -> any LanguageModelV4 {
         completionFactory(TogetherAICompletionModelId(rawValue: modelId))
     }
 
-    public func textEmbeddingModel(modelId: String) throws -> any EmbeddingModelV3<String> {
+    public func embeddingModel(modelId: String) throws -> any EmbeddingModelV4 {
         embeddingFactory(TogetherAIEmbeddingModelId(rawValue: modelId))
     }
 
-    public func imageModel(modelId: String) throws -> any ImageModelV3 {
+    public func imageModel(modelId: String) throws -> any ImageModelV4 {
         imageFactory(TogetherAIImageModelId(rawValue: modelId))
     }
 
-    public func rerankingModel(modelId: String) throws -> (any RerankingModelV3)? {
+    public func rerankingModel(modelId: String) throws -> (any RerankingModelV4)? {
         rerankingFactory(TogetherAIRerankingModelId(rawValue: modelId))
     }
 
-    public func callAsFunction(_ modelId: String) throws -> any LanguageModelV3 {
+    public func callAsFunction(_ modelId: String) throws -> any LanguageModelV4 {
         try languageModel(modelId: modelId)
     }
 
@@ -185,7 +157,7 @@ public final class TogetherAIProvider: ProviderV3 {
     }
 }
 
-public func createTogetherAIProvider(settings: TogetherAIProviderSettings = .init()) -> TogetherAIProvider {
+public func createTogetherAI(settings: TogetherAIProviderSettings = .init()) -> TogetherAIProvider {
     let baseURL = withoutTrailingSlash(settings.baseURL) ?? "https://api.together.xyz/v1"
 
     let headersClosure: @Sendable () -> [String: String] = {
@@ -199,7 +171,7 @@ public func createTogetherAIProvider(settings: TogetherAIProviderSettings = .ini
 
         return withUserAgentSuffix(
             computed.compactMapValues { $0 },
-            "ai-sdk/togetherai/\(TOGETHERAI_VERSION)"
+            "ai-sdk-togetherai/\(TOGETHERAI_VERSION)"
         )
     }
 
@@ -221,7 +193,9 @@ public func createTogetherAIProvider(settings: TogetherAIProviderSettings = .ini
             provider: "togetherai.chat",
             headers: headersClosure,
             url: urlBuilder,
-            fetch: fetch
+            fetch: fetch,
+            includeUsage: true,
+            supportsStructuredOutputs: modelId.rawValue == "deepseek-ai/DeepSeek-V4-Flash-0731"
         )
         return OpenAICompatibleChatLanguageModel(
             modelId: OpenAICompatibleChatModelId(rawValue: modelId.rawValue),
@@ -234,7 +208,8 @@ public func createTogetherAIProvider(settings: TogetherAIProviderSettings = .ini
             provider: "togetherai.completion",
             headers: headersClosure,
             url: urlBuilder,
-            fetch: fetch
+            fetch: fetch,
+            includeUsage: true
         )
         return OpenAICompatibleCompletionLanguageModel(
             modelId: OpenAICompatibleCompletionModelId(rawValue: modelId.rawValue),
@@ -288,9 +263,5 @@ public func createTogetherAIProvider(settings: TogetherAIProviderSettings = .ini
     )
 }
 
-/// Alias matching upstream naming (`createTogetherAI`).
-public func createTogetherAI(settings: TogetherAIProviderSettings = .init()) -> TogetherAIProvider {
-    createTogetherAIProvider(settings: settings)
-}
 
-public let togetherai = createTogetherAIProvider()
+public let togetherai = createTogetherAI()

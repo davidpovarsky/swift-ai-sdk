@@ -2,17 +2,34 @@ import Foundation
 import AISDKProvider
 import AISDKProviderUtils
 
+public enum OpenAICompatibleHeaders: Sendable, ExpressibleByDictionaryLiteral {
+    case value([String: String])
+    case resolve(@Sendable () async throws -> [String: String])
+
+    public init(dictionaryLiteral elements: (String, String)...) {
+        self = .value(Dictionary(elements, uniquingKeysWith: { _, new in new }))
+    }
+    public func resolve() async throws -> [String: String] {
+        switch self {
+        case .value(let headers): return headers
+        case .resolve(let resolver): return try await resolver()
+        }
+    }
+}
+
 public struct OpenAICompatibleProviderSettings: Sendable {
     public var baseURL: String
     public var name: String
     public var apiKey: String?
-    public var headers: [String: String]?
+    public var headers: OpenAICompatibleHeaders?
     public var queryParams: [String: String]?
     public var fetch: FetchFunction?
+    public var preserveGoogleThoughtSignatures: Bool
     public var includeUsage: Bool
     public var supportsStructuredOutputs: Bool
+    public var supportsMultiPartToolContent: Bool
     public var supportedUrls: (@Sendable () async throws -> [String: [NSRegularExpression]])?
-    public var transformRequestBody: (@Sendable (_ body: [String: JSONValue]) -> [String: JSONValue])?
+    public var transformRequestBody: (@Sendable (_ body: [String: JSONValue], _ warnings: inout [SharedV4Warning]) -> [String: JSONValue])?
     public var metadataExtractor: OpenAICompatibleMetadataExtractor?
     public var convertUsage: (@Sendable (_ usage: OpenAICompatibleChatUsage?) -> LanguageModelV4Usage)?
 
@@ -20,13 +37,15 @@ public struct OpenAICompatibleProviderSettings: Sendable {
         baseURL: String,
         name: String,
         apiKey: String? = nil,
-        headers: [String: String]? = nil,
+        headers: OpenAICompatibleHeaders? = nil,
         queryParams: [String: String]? = nil,
         fetch: FetchFunction? = nil,
+        preserveGoogleThoughtSignatures: Bool = false,
         includeUsage: Bool = false,
         supportsStructuredOutputs: Bool = false,
+        supportsMultiPartToolContent: Bool = false,
         supportedUrls: (@Sendable () async throws -> [String: [NSRegularExpression]])? = nil,
-        transformRequestBody: (@Sendable (_ body: [String: JSONValue]) -> [String: JSONValue])? = nil,
+        transformRequestBody: (@Sendable (_ body: [String: JSONValue], _ warnings: inout [SharedV4Warning]) -> [String: JSONValue])? = nil,
         metadataExtractor: OpenAICompatibleMetadataExtractor? = nil,
         convertUsage: (@Sendable (_ usage: OpenAICompatibleChatUsage?) -> LanguageModelV4Usage)? = nil
     ) {
@@ -36,8 +55,10 @@ public struct OpenAICompatibleProviderSettings: Sendable {
         self.headers = headers
         self.queryParams = queryParams
         self.fetch = fetch
+        self.preserveGoogleThoughtSignatures = preserveGoogleThoughtSignatures
         self.includeUsage = includeUsage
         self.supportsStructuredOutputs = supportsStructuredOutputs
+        self.supportsMultiPartToolContent = supportsMultiPartToolContent
         self.supportedUrls = supportedUrls
         self.transformRequestBody = transformRequestBody
         self.metadataExtractor = metadataExtractor
@@ -45,49 +66,7 @@ public struct OpenAICompatibleProviderSettings: Sendable {
     }
 }
 
-public final class OpenAICompatibleProvider: ProviderV3 {
-    private let languageFactory: @Sendable (OpenAICompatibleChatModelId) -> OpenAICompatibleChatLanguageModel
-    private let chatFactory: @Sendable (OpenAICompatibleChatModelId) -> OpenAICompatibleChatLanguageModel
-    private let completionFactory: @Sendable (OpenAICompatibleCompletionModelId) -> OpenAICompatibleCompletionLanguageModel
-    private let embeddingFactory: @Sendable (OpenAICompatibleEmbeddingModelId) -> OpenAICompatibleEmbeddingModel
-    private let imageFactory: @Sendable (OpenAICompatibleImageModelId) -> OpenAICompatibleImageModel
-
-    public init(
-        languageFactory: @escaping @Sendable (OpenAICompatibleChatModelId) -> OpenAICompatibleChatLanguageModel,
-        chatFactory: @escaping @Sendable (OpenAICompatibleChatModelId) -> OpenAICompatibleChatLanguageModel,
-        completionFactory: @escaping @Sendable (OpenAICompatibleCompletionModelId) -> OpenAICompatibleCompletionLanguageModel,
-        embeddingFactory: @escaping @Sendable (OpenAICompatibleEmbeddingModelId) -> OpenAICompatibleEmbeddingModel,
-        imageFactory: @escaping @Sendable (OpenAICompatibleImageModelId) -> OpenAICompatibleImageModel
-    ) {
-        self.languageFactory = languageFactory
-        self.chatFactory = chatFactory
-        self.completionFactory = completionFactory
-        self.embeddingFactory = embeddingFactory
-        self.imageFactory = imageFactory
-    }
-
-    public func languageModel(modelId: String) throws -> any LanguageModelV3 {
-        languageFactory(OpenAICompatibleChatModelId(rawValue: modelId))
-    }
-
-    public func chatModel(modelId: String) throws -> any LanguageModelV3 {
-        chatFactory(OpenAICompatibleChatModelId(rawValue: modelId))
-    }
-
-    public func completionModel(modelId: String) throws -> any LanguageModelV3 {
-        completionFactory(OpenAICompatibleCompletionModelId(rawValue: modelId))
-    }
-
-    public func textEmbeddingModel(modelId: String) throws -> any EmbeddingModelV3<String> {
-        embeddingFactory(OpenAICompatibleEmbeddingModelId(rawValue: modelId))
-    }
-
-    public func imageModel(modelId: String) throws -> any ImageModelV3 {
-        imageFactory(OpenAICompatibleImageModelId(rawValue: modelId))
-    }
-}
-
-public final class OpenAICompatibleProviderV4: ProviderV4 {
+public final class OpenAICompatibleProvider: ProviderV4 {
     private let languageFactory: @Sendable (OpenAICompatibleChatModelId) -> any LanguageModelV4
     private let chatFactory: @Sendable (OpenAICompatibleChatModelId) -> any LanguageModelV4
     private let completionFactory: @Sendable (OpenAICompatibleCompletionModelId) -> any LanguageModelV4
@@ -108,6 +87,10 @@ public final class OpenAICompatibleProviderV4: ProviderV4 {
         self.imageFactory = imageFactory
     }
 
+    public func callAsFunction(_ modelId: String) -> any LanguageModelV4 {
+        languageFactory(OpenAICompatibleChatModelId(rawValue: modelId))
+    }
+
     public func languageModel(modelId: String) throws -> any LanguageModelV4 {
         languageFactory(OpenAICompatibleChatModelId(rawValue: modelId))
     }
@@ -124,10 +107,6 @@ public final class OpenAICompatibleProviderV4: ProviderV4 {
         embeddingFactory(OpenAICompatibleEmbeddingModelId(rawValue: modelId))
     }
 
-    public func textEmbeddingModel(modelId: String) throws -> any EmbeddingModelV4 {
-        embeddingFactory(OpenAICompatibleEmbeddingModelId(rawValue: modelId))
-    }
-
     public func imageModel(modelId: String) throws -> any ImageModelV4 {
         imageFactory(OpenAICompatibleImageModelId(rawValue: modelId))
     }
@@ -135,13 +114,9 @@ public final class OpenAICompatibleProviderV4: ProviderV4 {
 
 private struct OpenAICompatibleModelFactories: Sendable {
     let languageFactory: @Sendable (OpenAICompatibleChatModelId) -> OpenAICompatibleChatLanguageModel
-    let languageFactoryV4: @Sendable (OpenAICompatibleChatModelId) -> OpenAICompatibleChatLanguageModelV4
     let completionFactory: @Sendable (OpenAICompatibleCompletionModelId) -> OpenAICompatibleCompletionLanguageModel
-    let completionFactoryV4: @Sendable (OpenAICompatibleCompletionModelId) -> OpenAICompatibleCompletionLanguageModelV4
     let embeddingFactory: @Sendable (OpenAICompatibleEmbeddingModelId) -> OpenAICompatibleEmbeddingModel
-    let embeddingFactoryV4: @Sendable (OpenAICompatibleEmbeddingModelId) -> OpenAICompatibleEmbeddingModelV4
     let imageFactory: @Sendable (OpenAICompatibleImageModelId) -> OpenAICompatibleImageModel
-    let imageFactoryV4: @Sendable (OpenAICompatibleImageModelId) -> OpenAICompatibleImageModelV4
 }
 
 private func makeOpenAICompatibleModelFactories(
@@ -150,22 +125,11 @@ private func makeOpenAICompatibleModelFactories(
     let baseURL = withoutTrailingSlash(settings.baseURL) ?? settings.baseURL
     let providerName = settings.name
 
-    var headerEntries: [String: String?] = [:]
-    if let apiKey = settings.apiKey, !apiKey.isEmpty {
-        headerEntries["Authorization"] = "Bearer \(apiKey)"
-    }
-    if let customHeaders = settings.headers {
-        for (key, value) in customHeaders {
-            headerEntries[key] = value
-        }
-    }
-    let baseHeaders = headerEntries
-
-    let headersClosure: @Sendable () -> [String: String] = {
-        withUserAgentSuffix(
-            baseHeaders,
-            "ai-sdk/openai-compatible/\(OPENAI_COMPATIBLE_VERSION)"
-        )
+    let headersClosure: @Sendable () async throws -> [String: String] = {
+        var headers: [String: String?] = [:]
+        if let key = settings.apiKey, !key.isEmpty { headers["Authorization"] = "Bearer \(key)" }
+        let custom = try await settings.headers?.resolve().mapValues(Optional.some)
+        return withUserAgentSuffix(combineHeaders(headers, custom), "ai-sdk-openai-compatible/\(OPENAI_COMPATIBLE_VERSION)")
     }
 
     let queryItems = settings.queryParams
@@ -183,8 +147,10 @@ private func makeOpenAICompatibleModelFactories(
     }
 
     let commonFetch = settings.fetch
+    let preserveGoogleThoughtSignatures = settings.preserveGoogleThoughtSignatures
     let includeUsage = settings.includeUsage
     let supportsStructuredOutputs = settings.supportsStructuredOutputs
+    let supportsMultiPartToolContent = settings.supportsMultiPartToolContent
     let supportedUrls = settings.supportedUrls
     let transformRequestBody = settings.transformRequestBody
     let metadataExtractor = settings.metadataExtractor
@@ -198,10 +164,12 @@ private func makeOpenAICompatibleModelFactories(
             headers: headersClosure,
             url: urlBuilder,
             fetch: commonFetch,
+            preserveGoogleThoughtSignatures: preserveGoogleThoughtSignatures,
             includeUsage: includeUsage,
             errorConfiguration: errorConfiguration,
             metadataExtractor: metadataExtractor,
             supportsStructuredOutputs: supportsStructuredOutputs,
+            supportsMultiPartToolContent: supportsMultiPartToolContent,
             supportedUrls: supportedUrls,
             transformRequestBody: transformRequestBody,
             convertUsage: convertUsage
@@ -210,10 +178,6 @@ private func makeOpenAICompatibleModelFactories(
 
     let languageFactory: @Sendable (OpenAICompatibleChatModelId) -> OpenAICompatibleChatLanguageModel = { modelId in
         OpenAICompatibleChatLanguageModel(modelId: modelId, config: chatConfig())
-    }
-
-    let languageFactoryV4: @Sendable (OpenAICompatibleChatModelId) -> OpenAICompatibleChatLanguageModelV4 = { modelId in
-        OpenAICompatibleChatLanguageModelV4(modelId: modelId, config: chatConfig())
     }
 
     let completionConfig: @Sendable () -> OpenAICompatibleCompletionConfig = {
@@ -231,10 +195,6 @@ private func makeOpenAICompatibleModelFactories(
         OpenAICompatibleCompletionLanguageModel(modelId: modelId, config: completionConfig())
     }
 
-    let completionFactoryV4: @Sendable (OpenAICompatibleCompletionModelId) -> OpenAICompatibleCompletionLanguageModelV4 = { modelId in
-        OpenAICompatibleCompletionLanguageModelV4(modelId: modelId, config: completionConfig())
-    }
-
     let embeddingConfig: @Sendable () -> OpenAICompatibleEmbeddingConfig = {
         OpenAICompatibleEmbeddingConfig(
             provider: "\(providerName).embedding",
@@ -247,10 +207,6 @@ private func makeOpenAICompatibleModelFactories(
 
     let embeddingFactory: @Sendable (OpenAICompatibleEmbeddingModelId) -> OpenAICompatibleEmbeddingModel = { modelId in
         OpenAICompatibleEmbeddingModel(modelId: modelId, config: embeddingConfig())
-    }
-
-    let embeddingFactoryV4: @Sendable (OpenAICompatibleEmbeddingModelId) -> OpenAICompatibleEmbeddingModelV4 = { modelId in
-        OpenAICompatibleEmbeddingModelV4(modelId: modelId, config: embeddingConfig())
     }
 
     let imageConfig: @Sendable () -> OpenAICompatibleImageModelConfig = {
@@ -267,37 +223,15 @@ private func makeOpenAICompatibleModelFactories(
         OpenAICompatibleImageModel(modelId: modelId, config: imageConfig())
     }
 
-    let imageFactoryV4: @Sendable (OpenAICompatibleImageModelId) -> OpenAICompatibleImageModelV4 = { modelId in
-        OpenAICompatibleImageModelV4(modelId: modelId, config: imageConfig())
-    }
-
     return OpenAICompatibleModelFactories(
         languageFactory: languageFactory,
-        languageFactoryV4: languageFactoryV4,
         completionFactory: completionFactory,
-        completionFactoryV4: completionFactoryV4,
         embeddingFactory: embeddingFactory,
-        embeddingFactoryV4: embeddingFactoryV4,
-        imageFactory: imageFactory,
-        imageFactoryV4: imageFactoryV4
+        imageFactory: imageFactory
     )
 }
 
 public func createOpenAICompatible(
-    settings: OpenAICompatibleProviderSettings
-) -> OpenAICompatibleProviderV4 {
-    let factories = makeOpenAICompatibleModelFactories(settings: settings)
-
-    return OpenAICompatibleProviderV4(
-        languageFactory: factories.languageFactoryV4,
-        chatFactory: factories.languageFactoryV4,
-        completionFactory: factories.completionFactoryV4,
-        embeddingFactory: factories.embeddingFactoryV4,
-        imageFactory: factories.imageFactoryV4
-    )
-}
-
-public func createOpenAICompatibleProvider(
     settings: OpenAICompatibleProviderSettings
 ) -> OpenAICompatibleProvider {
     let factories = makeOpenAICompatibleModelFactories(settings: settings)

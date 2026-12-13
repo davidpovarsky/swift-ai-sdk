@@ -82,6 +82,7 @@ struct GatewayEmbeddingModelTests {
 
         _ = try await model.doEmbed(options: .init(
             values: ["sunny", "rainy"],
+            dimensions: 64,
             headers: ["Custom-Header": "test-value"]
         ))
 
@@ -98,7 +99,7 @@ struct GatewayEmbeddingModelTests {
         let headers = normalizedHeaders(request)
         #expect(headers["authorization"] == "Bearer test-token")
         #expect(headers["custom-header"] == "test-value")
-        #expect(headers["ai-embedding-model-specification-version"] == "3")
+        #expect(headers["ai-embedding-model-specification-version"] == "4")
         #expect(headers["ai-model-id"] == "openai/text-embedding-3-small")
         for (key, value) in o11yHeaders {
             #expect(headers[key] == value)
@@ -109,6 +110,7 @@ struct GatewayEmbeddingModelTests {
             return
         }
         #expect(values == ["sunny", "rainy"])
+        #expect(json["dimensions"] as? Int == 64)
         #expect(json["providerOptions"] == nil)
     }
 

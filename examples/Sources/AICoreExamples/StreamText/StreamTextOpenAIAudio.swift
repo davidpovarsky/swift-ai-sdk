@@ -11,9 +11,9 @@ struct StreamTextOpenAIAudioExample: Example {
     do {
       let audioData = try loadAudio()
 
-      let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
+      let result = try streamText(
         model: openai("gpt-4o-audio-preview"),
-        system: nil,
+        instructions: nil,
         messages: [
           .user(UserModelMessage(
             content: .parts([

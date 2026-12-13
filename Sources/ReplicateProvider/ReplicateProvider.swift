@@ -30,7 +30,7 @@ public struct ReplicateProviderSettings: Sendable {
     }
 }
 
-public final class ReplicateProvider: ProviderV3 {
+public final class ReplicateProvider: ProviderV4, VideoProviderV4 {
     private let imageFactory: @Sendable (ReplicateImageModelId) -> ReplicateImageModel
     private let videoFactory: @Sendable (ReplicateVideoModelId) -> ReplicateVideoModel
 
@@ -42,20 +42,20 @@ public final class ReplicateProvider: ProviderV3 {
         self.videoFactory = videoFactory
     }
 
-    // MARK: ProviderV3
-    public func languageModel(modelId: String) throws -> any LanguageModelV3 {
+    // MARK: ProviderV4
+    public func languageModel(modelId: String) throws -> any LanguageModelV4 {
         throw NoSuchModelError(modelId: modelId, modelType: .languageModel)
     }
 
-    public func textEmbeddingModel(modelId: String) throws -> any EmbeddingModelV3<String> {
-        throw NoSuchModelError(modelId: modelId, modelType: .textEmbeddingModel)
+    public func embeddingModel(modelId: String) throws -> any EmbeddingModelV4 {
+        throw NoSuchModelError(modelId: modelId, modelType: .embeddingModel)
     }
 
-    public func imageModel(modelId: String) throws -> any ImageModelV3 {
+    public func imageModel(modelId: String) throws -> any ImageModelV4 {
         imageFactory(ReplicateImageModelId(rawValue: modelId))
     }
 
-    public func videoModel(modelId: String) throws -> (any VideoModelV3)? {
+    public func videoModel(modelId: String) throws -> any VideoModelV4 {
         videoFactory(ReplicateVideoModelId(rawValue: modelId))
     }
 
@@ -81,81 +81,22 @@ public final class ReplicateProvider: ProviderV3 {
 public func createReplicate(settings: ReplicateProviderSettings = .init()) -> ReplicateProvider {
     let baseURL = withoutTrailingSlash(settings.baseURL) ?? "https://api.replicate.com/v1"
 
-    func defaultReplicateFetchFunction() -> FetchFunction {
-        { request in
-            let session = URLSession.shared
+    let fetch = settings.fetch
 
-            if #available(macOS 12.0, iOS 15.0, tvOS 15.0, watchOS 8.0, *) {
-                let (bytes, response) = try await session.bytes(for: request)
-                let stream = AsyncThrowingStream<Data, Error> { continuation in
-                    Task {
-                        var buffer = Data()
-                        buffer.reserveCapacity(16_384)
-
-                        do {
-                            for try await byte in bytes {
-                                buffer.append(byte)
-
-                                if buffer.count >= 16_384 {
-                                    continuation.yield(buffer)
-                                    buffer.removeAll(keepingCapacity: true)
-                                }
-                            }
-
-                            if !buffer.isEmpty {
-                                continuation.yield(buffer)
-                            }
-
-                            continuation.finish()
-                        } catch {
-                            continuation.finish(throwing: error)
-                        }
-                    }
-                }
-
-                return FetchResponse(body: .stream(stream), urlResponse: response)
-            } else {
-                let (data, response) = try await session.data(for: request)
-                return FetchResponse(body: .data(data), urlResponse: response)
-            }
-        }
-    }
-
-    func createReplicateAuthFetch(apiToken: String?, customFetch: FetchFunction?) -> FetchFunction {
-        let baseFetch = customFetch ?? defaultReplicateFetchFunction()
-
-        return { request in
-            var modified = request
-            var headers = modified.allHTTPHeaderFields ?? [:]
-
-            let hasAuthorization = headers.keys.contains { $0.lowercased() == "authorization" }
-            if !hasAuthorization {
-                let resolved = try loadAPIKey(
-                    apiKey: apiToken,
-                    environmentVariableName: "REPLICATE_API_TOKEN",
-                    description: "Replicate"
-                )
-                headers["Authorization"] = "Bearer \(resolved)"
-                modified.allHTTPHeaderFields = headers
-            }
-
-            return try await baseFetch(modified)
-        }
-    }
-
-    let fetch = createReplicateAuthFetch(
-        apiToken: settings.apiToken,
-        customFetch: settings.fetch
-    )
-
-    let headersClosure: @Sendable () -> [String: String?] = {
-        var headers: [String: String?] = [:]
+    let headersClosure: @Sendable () throws -> [String: String?] = {
+        _ = try validateBaseURL(baseURL)
+        let apiToken = try loadAPIKey(
+            apiKey: settings.apiToken,
+            environmentVariableName: "REPLICATE_API_TOKEN",
+            description: "Replicate"
+        )
+        var headers: [String: String?] = ["Authorization": "Bearer \(apiToken)"]
 
         if let extra = settings.headers {
             for (k, v) in extra { headers[k] = v }
         }
 
-        let withUA = withUserAgentSuffix(headers, "ai-sdk/replicate/\(REPLICATE_PROVIDER_VERSION)")
+        let withUA = withUserAgentSuffix(headers, "ai-sdk-replicate/\(VERSION)")
         return withUA.mapValues { Optional($0) }
     }
 

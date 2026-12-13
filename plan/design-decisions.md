@@ -80,3 +80,26 @@ References and authored fixture names are recorded in upstream/providers/openai.
 This is an intentional API/observability extension to the existing Swift fork,
 not a broad upstream parity refresh. Native compilation and test evidence must
 be supplied by the integration owner before this new slice is described as verified.
+
+## Native V4 migration of fork behavior
+
+The upstream 0.20 release retired V3, its adapters, the stream actor, and the
+legacy telemetry API. This integration uses the native V4 tool execution path.
+Consumers pinned to a V3 API must migrate before changing their revision.
+
+* Google-compatible tools that need the original strict string and Google
+  namespace contract set `preserveGoogleThoughtSignatures: true` on
+  `OpenAICompatibleProviderSettings` and on any direct call to the message
+  converter. The default V4 converter keeps its upstream coercion rules.
+* Raw accepted input now travels through `ToolExecutionOptions.rawInput`.
+  Only untransformed input retains its original bytes. The execution boundary
+  revalidates the raw JSON using the same Foundation representation used by
+  parsing. Omitted approval schema input and explicit JSON null are distinct.
+  Ambiguous approvals yield a denial for the affected call during execution,
+  leaving independently approved sibling calls usable.
+* Cache counters are available from the V4 OpenTelemetry integration with
+  supplemental usage enabled. They do not require recording inputs or outputs.
+
+Before promotion, verify consuming apps against this revision, including
+their local model implementations and tool approval flows. The Apple suite
+does not establish non-Apple availability of CryptoKit or URLSession.AsyncBytes.

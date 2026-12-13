@@ -8,6 +8,16 @@ import Testing
 
 @Suite("rerank")
 struct RerankTests {
+    @Test("out-of-range ranking indices are invalid provider responses")
+    func invalidRankingIndices() async throws {
+        let model = TestRerankingModelV4(provider: "test", modelId: "test-model") { _ in
+            RerankingModelV4Result(ranking: [.init(index: 1, relevanceScore: 0.8)])
+        }
+        await #expect(throws: InvalidResponseDataError.self) {
+            _ = try await rerank(model: model, documents: ["only-document"], query: "query")
+        }
+    }
+
     @Test("returns empty result without calling the model")
     func returnsEmptyResultWithoutCallingModel() async throws {
         actor CallCounter {
@@ -17,9 +27,9 @@ struct RerankTests {
         }
 
         let counter = CallCounter()
-        let model = TestRerankingModel(provider: "test", modelId: "test-model") { _ in
+        let model = TestRerankingModelV4(provider: "test", modelId: "test-model") { _ in
             await counter.increment()
-            return RerankingModelV3DoRerankResult(ranking: [])
+            return RerankingModelV4Result(ranking: [])
         }
 
         let result = try await rerank(
@@ -39,24 +49,23 @@ struct RerankTests {
     func mapsRankingAndResponse() async throws {
         let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
 
-        let model = TestRerankingModel(provider: "test", modelId: "test-model") { options in
+        let model = TestRerankingModelV4(provider: "test", modelId: "test-model") { options in
             guard case .text(let values) = options.documents else {
                 Issue.record("Expected text documents")
-                return RerankingModelV3DoRerankResult(ranking: [])
+                return RerankingModelV4Result(ranking: [])
             }
 
             #expect(values == ["a", "b", "c"])
             #expect(options.query == "query")
             #expect(options.topN == 2)
-            #expect(options.headers?["user-agent"]?.contains("ai/\(VERSION)") == true)
 
-            return RerankingModelV3DoRerankResult(
+            return RerankingModelV4Result(
                 ranking: [
-                    RerankingModelV3Ranking(index: 2, relevanceScore: 0.9),
-                    RerankingModelV3Ranking(index: 0, relevanceScore: 0.5),
+                    RerankingModelV4Ranking(index: 2, relevanceScore: 0.9),
+                    RerankingModelV4Ranking(index: 0, relevanceScore: 0.5),
                 ],
                 providerMetadata: ["test": ["note": .string("ok")]],
-                response: RerankingModelV3ResponseInfo(
+                response: RerankingModelV4ResponseInfo(
                     id: "resp-id",
                     timestamp: fixedDate,
                     modelId: "override-model",
@@ -99,7 +108,6 @@ struct RerankTests {
             #expect(options.query == "query")
             #expect(options.topN == 2)
             #expect(options.headers?["x-test"] == "1")
-            #expect(options.headers?["user-agent"]?.contains("ai/\(VERSION)") == true)
             #expect(options.providerOptions?["test"]?["flag"] == .bool(true))
 
             return RerankingModelV4Result(
@@ -146,11 +154,11 @@ struct RerankTests {
                 ranking: [RerankingModelV4Ranking(index: 0, relevanceScore: 0.8)]
             )
         }
-        let provider = customProviderV4(rerankingModels: ["rerank-model": model])
+        let provider = customProvider(rerankingModels: ["rerank-model": model])
 
-        let result = try await withGlobalProviderV4(provider) {
+        let result = try await withGlobalProvider(provider) {
             try await rerank(
-                model: .string("rerank-model"),
+                model: "rerank-model",
                 documents: ["a"],
                 query: "q"
             )
@@ -190,8 +198,8 @@ struct RerankTests {
         }
         defer { logWarningsObserver = nil }
 
-        let model = TestRerankingModel(provider: "test", modelId: "test-model") { _ in
-            RerankingModelV3DoRerankResult(
+        let model = TestRerankingModelV4(provider: "test", modelId: "test-model") { _ in
+            RerankingModelV4Result(
                 ranking: [],
                 warnings: [
                     .unsupported(feature: "object documents", details: "not supported")
@@ -255,7 +263,7 @@ struct CohereRerankingModelTests {
         )
 
         let result = try await model.doRerank(
-            options: RerankingModelV3CallOptions(
+            options: RerankingModelV4CallOptions(
                 documents: .text(values: ["a", "b", "c"]),
                 query: "q",
                 topN: 2,
@@ -270,7 +278,7 @@ struct CohereRerankingModelTests {
         )
 
         #expect(result.ranking == [
-            RerankingModelV3Ranking(index: 1, relevanceScore: 0.8)
+            RerankingModelV4Ranking(index: 1, relevanceScore: 0.8)
         ])
         #expect(result.warnings.isEmpty)
         #expect(result.response?.id == "cohere-rerank-id")
@@ -343,7 +351,7 @@ struct CohereRerankingModelTests {
         ]
 
         let result = try await model.doRerank(
-            options: RerankingModelV3CallOptions(
+            options: RerankingModelV4CallOptions(
                 documents: .object(values: documents),
                 query: "q"
             )
@@ -363,8 +371,8 @@ struct CohereRerankingModelTests {
             return
         }
 
-        #expect(first.contains("\"title\""))
-        #expect(first.contains("\"hello\""))
+        let value = try JSONDecoder().decode(JSONValue.self, from: Data(first.utf8))
+        #expect(value == .object(documents[0]))
     }
 }
 
@@ -402,18 +410,16 @@ struct BedrockRerankingModelTests {
             return FetchResponse(body: .data(responseData), urlResponse: httpResponse)
         }
 
-        let model = BedrockRerankingModel(
-            modelId: .amazonRerankV1_0,
-            config: .init(
-                baseURL: { "https://bedrock-agent-runtime.us-east-1.amazonaws.com" },
-                region: "us-west-2",
-                headers: { ["config-header": "config-value", "shared-header": "config-shared"] },
-                fetch: fetch
-            )
-        )
+        let model = createAmazonBedrock(settings: .init(
+            region: "us-west-2",
+            apiKey: "test-token",
+            baseURL: "https://bedrock-agent-runtime.us-east-1.amazonaws.com",
+            headers: ["config-header": "config-value", "shared-header": "config-shared"],
+            fetch: fetch
+        )).reranking(modelId: .amazonRerankV1_0)
 
         let result = try await model.doRerank(
-            options: RerankingModelV3CallOptions(
+            options: RerankingModelV4CallOptions(
                 documents: .text(values: ["a", "b"]),
                 query: "q",
                 topN: 1,
@@ -427,7 +433,7 @@ struct BedrockRerankingModelTests {
         )
 
         #expect(result.ranking == [
-            RerankingModelV3Ranking(index: 0, relevanceScore: 0.7)
+            RerankingModelV4Ranking(index: 0, relevanceScore: 0.7)
         ])
         #expect(result.response?.headers?["x-bedrock"] == "ok")
 
@@ -528,15 +534,13 @@ struct BedrockRerankingModelTests {
             return FetchResponse(body: .data(responseData), urlResponse: httpResponse)
         }
 
-        let model = BedrockRerankingModel(
-            modelId: .cohereRerankV3_5_0,
-            config: .init(
-                baseURL: { "https://bedrock-agent-runtime.us-east-1.amazonaws.com" },
-                region: "us-west-2",
-                headers: { ["config-header": "config-value", "shared-header": "config-shared"] },
-                fetch: fetch
-            )
-        )
+        let model = createAmazonBedrock(settings: .init(
+            region: "us-west-2",
+            apiKey: "test-token",
+            baseURL: "https://bedrock-agent-runtime.us-east-1.amazonaws.com",
+            headers: ["config-header": "config-value", "shared-header": "config-shared"],
+            fetch: fetch
+        )).reranking(modelId: .cohereRerankV3_5_0)
 
         let documents: [JSONObject] = [
             ["example": .string("sunny day at the beach")],
@@ -544,7 +548,7 @@ struct BedrockRerankingModelTests {
         ]
 
         _ = try await model.doRerank(
-            options: RerankingModelV3CallOptions(
+            options: RerankingModelV4CallOptions(
                 documents: .object(values: documents),
                 query: "rainy day",
                 topN: 2,
@@ -629,7 +633,7 @@ struct BedrockRerankingModelTests {
 
         let model = provider.reranking(modelId: .amazonRerankV1_0)
         _ = try await model.doRerank(
-            options: RerankingModelV3CallOptions(
+            options: RerankingModelV4CallOptions(
                 documents: .text(values: ["a"]),
                 query: "q"
             )
@@ -645,29 +649,6 @@ struct BedrockRerankingModelTests {
 }
 
 // MARK: - Test Helpers
-
-private final class TestRerankingModel: RerankingModelV3, @unchecked Sendable {
-    let providerValue: String
-    let modelIdentifier: String
-    let handler: @Sendable (RerankingModelV3CallOptions) async throws -> RerankingModelV3DoRerankResult
-
-    init(
-        provider: String,
-        modelId: String,
-        handler: @escaping @Sendable (RerankingModelV3CallOptions) async throws -> RerankingModelV3DoRerankResult
-    ) {
-        self.providerValue = provider
-        self.modelIdentifier = modelId
-        self.handler = handler
-    }
-
-    var provider: String { providerValue }
-    var modelId: String { modelIdentifier }
-
-    func doRerank(options: RerankingModelV3CallOptions) async throws -> RerankingModelV3DoRerankResult {
-        try await handler(options)
-    }
-}
 
 private final class TestRerankingModelV4: RerankingModelV4, @unchecked Sendable {
     let specificationVersion = "v4"

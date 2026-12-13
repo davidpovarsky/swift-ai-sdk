@@ -11,7 +11,7 @@ import Testing
  Port of `@ai-sdk/azure/src/azure-openai-provider.test.ts`.
  */
 
-let TEST_PROMPT: LanguageModelV3Prompt = [
+let TEST_PROMPT: LanguageModelV4Prompt = [
     .user(content: [.text(.init(text: "Hello"))], providerOptions: nil)
 ]
 
@@ -29,37 +29,6 @@ struct AzureProviderTests {
             throw NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "No body"])
         }
         return try JSONSerialization.jsonObject(with: body) as! [String: Any]
-    }
-
-    static func makeConfig(
-        provider: String,
-        fetch: FetchFunction? = nil,
-        fileIdPrefixes: [String]? = nil
-    ) -> OpenAIConfig {
-        let settings = AzureProviderSettings(
-            resourceName: "test-resource",
-            apiKey: "test-api-key",
-            fetch: fetch
-        )
-
-        let azureProvider = createAzure(settings: settings)
-
-        // Extract config from created model - we'll use a simple approach
-        let urlBuilder: @Sendable (OpenAIConfig.URLOptions) -> String = { options in
-            "https://test-resource.openai.azure.com/openai/v1\(options.path)?api-version=v1"
-        }
-
-        return OpenAIConfig(
-            provider: provider,
-            url: urlBuilder,
-            headers: {
-                [
-                    "api-key": "test-api-key"
-                ]
-            },
-            fetch: fetch,
-            fileIdPrefixes: fileIdPrefixes
-        )
     }
 
     // MARK: - Chat Tests
@@ -107,13 +76,13 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        _ = try await provider("test-deployment").doGenerate(options: LanguageModelV3CallOptions(prompt: TEST_PROMPT))
+        _ = try await provider.chat("test-deployment").doGenerate(options: LanguageModelV4CallOptions(prompt: TEST_PROMPT))
 
         guard let request = await capture.value(),
               let url = request.url,
@@ -169,14 +138,14 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch,
             apiVersion: "2025-04-01-preview"
         ))
 
-        _ = try await provider("test-deployment").doGenerate(options: LanguageModelV3CallOptions(prompt: TEST_PROMPT))
+        _ = try await provider.chat("test-deployment").doGenerate(options: LanguageModelV4CallOptions(prompt: TEST_PROMPT))
 
         guard let request = await capture.value(),
               let url = request.url,
@@ -232,14 +201,14 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             headers: ["Custom-Provider-Header": "provider-header-value"],
             fetch: fetch
         ))
 
-        _ = try await provider("test-deployment").doGenerate(options: LanguageModelV3CallOptions(
+        _ = try await provider.chat("test-deployment").doGenerate(options: LanguageModelV4CallOptions(
             prompt: TEST_PROMPT,
             headers: ["Custom-Request-Header": "request-header-value"]
         ))
@@ -252,7 +221,7 @@ struct AzureProviderTests {
         #expect(request.value(forHTTPHeaderField: "api-key") == "test-api-key")
         #expect(request.value(forHTTPHeaderField: "Custom-Provider-Header") == "provider-header-value")
         #expect(request.value(forHTTPHeaderField: "Custom-Request-Header") == "request-header-value")
-        #expect(request.value(forHTTPHeaderField: "User-Agent")?.contains("ai-sdk/azure") == true)
+        #expect(request.value(forHTTPHeaderField: "User-Agent")?.contains("ai-sdk-azure/") == true)
     }
 
     @Test("should use the baseURL correctly for chat")
@@ -298,13 +267,13 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             baseURL: "https://test-resource.openai.azure.com/openai",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        _ = try await provider("test-deployment").doGenerate(options: LanguageModelV3CallOptions(prompt: TEST_PROMPT))
+        _ = try await provider.chat("test-deployment").doGenerate(options: LanguageModelV4CallOptions(prompt: TEST_PROMPT))
 
         guard let request = await capture.value(),
               let url = request.url else {
@@ -357,13 +326,13 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        _ = try await provider.completion(.init(rawValue: "gpt-35-turbo-instruct")).doGenerate(options: LanguageModelV3CallOptions(prompt: TEST_PROMPT))
+        _ = try await provider.completion(.init(rawValue: "gpt-35-turbo-instruct")).doGenerate(options: LanguageModelV4CallOptions(prompt: TEST_PROMPT))
 
         guard let request = await capture.value(),
               let url = request.url,
@@ -416,14 +385,14 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             headers: ["Custom-Provider-Header": "provider-header-value"],
             fetch: fetch
         ))
 
-        _ = try await provider.completion(.init(rawValue: "gpt-35-turbo-instruct")).doGenerate(options: LanguageModelV3CallOptions(
+        _ = try await provider.completion(.init(rawValue: "gpt-35-turbo-instruct")).doGenerate(options: LanguageModelV4CallOptions(
             prompt: TEST_PROMPT,
             headers: ["Custom-Request-Header": "request-header-value"]
         ))
@@ -436,7 +405,7 @@ struct AzureProviderTests {
         #expect(request.value(forHTTPHeaderField: "api-key") == "test-api-key")
         #expect(request.value(forHTTPHeaderField: "Custom-Provider-Header") == "provider-header-value")
         #expect(request.value(forHTTPHeaderField: "Custom-Request-Header") == "request-header-value")
-        #expect(request.value(forHTTPHeaderField: "User-Agent")?.contains("ai-sdk/azure") == true)
+        #expect(request.value(forHTTPHeaderField: "User-Agent")?.contains("ai-sdk-azure/") == true)
     }
 
     // MARK: - Transcription Tests
@@ -471,16 +440,19 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        _ = try await provider.transcription(.init(rawValue: "whisper-1")).doGenerate(options: TranscriptionModelV3CallOptions(
+        let api: any ProviderV4 = provider
+        let model = try #require(try api.transcriptionModel(modelId: "whisper-1"))
+        let result = try await model.doGenerate(options: TranscriptionModelV4CallOptions(
             audio: .binary(Data()),
             mediaType: "audio/wav"
         ))
+        #expect(result.text == "Hello, world!")
 
         guard let request = await capture.value(),
               let url = request.url else {
@@ -521,17 +493,20 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch,
             useDeploymentBasedUrls: true
         ))
 
-        _ = try await provider.transcription(.init(rawValue: "whisper-1")).doGenerate(options: TranscriptionModelV3CallOptions(
+        let api: any ProviderV4 = provider
+        let model = try #require(try api.transcriptionModel(modelId: "whisper-1"))
+        let result = try await model.doGenerate(options: TranscriptionModelV4CallOptions(
             audio: .binary(Data()),
             mediaType: "audio/wav"
         ))
+        #expect(result.text == "Hello, world!")
 
         guard let request = await capture.value(),
               let url = request.url else {
@@ -567,13 +542,16 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(audioData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        _ = try await provider.speech(.init(rawValue: "tts-1")).doGenerate(options: SpeechModelV3CallOptions(text: "Hello, world!"))
+        let api: any ProviderV4 = provider
+        let model = try #require(try api.speechModel(modelId: "tts-1"))
+        let result = try await model.doGenerate(options: SpeechModelV4CallOptions(text: "Hello, world!"))
+        #expect(result.audio == .binary(audioData))
 
         guard let request = await capture.value(),
               let url = request.url else {
@@ -630,13 +608,13 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        _ = try await provider.textEmbedding(.init(rawValue: "my-embedding")).doEmbed(options: EmbeddingModelV3DoEmbedOptions(values: ["sunny day at the beach", "rainy day in the city"]))
+        _ = try await provider.embedding(.init(rawValue: "my-embedding")).doEmbed(options: EmbeddingModelV4CallOptions(values: ["sunny day at the beach", "rainy day in the city"]))
 
         guard let request = await capture.value(),
               let url = request.url,
@@ -693,14 +671,14 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             headers: ["Custom-Provider-Header": "provider-header-value"],
             fetch: fetch
         ))
 
-        _ = try await provider.textEmbedding(.init(rawValue: "my-embedding")).doEmbed(options: EmbeddingModelV3DoEmbedOptions(
+        _ = try await provider.embedding(.init(rawValue: "my-embedding")).doEmbed(options: EmbeddingModelV4CallOptions(
             values: ["sunny day at the beach", "rainy day in the city"],
             headers: ["Custom-Request-Header": "request-header-value"]
         ))
@@ -713,7 +691,7 @@ struct AzureProviderTests {
         #expect(request.value(forHTTPHeaderField: "api-key") == "test-api-key")
         #expect(request.value(forHTTPHeaderField: "Custom-Provider-Header") == "provider-header-value")
         #expect(request.value(forHTTPHeaderField: "Custom-Request-Header") == "request-header-value")
-        #expect(request.value(forHTTPHeaderField: "User-Agent")?.contains("ai-sdk/azure") == true)
+        #expect(request.value(forHTTPHeaderField: "User-Agent")?.contains("ai-sdk-azure/") == true)
     }
 
     // MARK: - Image Tests
@@ -754,13 +732,13 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        _ = try await provider.imageModel(.init(rawValue: "dalle-deployment")).doGenerate(options: ImageModelV3CallOptions(
+        _ = try await provider.imageModel("dalle-deployment").doGenerate(options: ImageModelV4CallOptions(
             prompt: "A cute baby sea otter",
             n: 1,
             size: "1024x1024"
@@ -813,14 +791,14 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch,
             apiVersion: "2025-04-01-preview"
         ))
 
-        _ = try await provider.imageModel(.init(rawValue: "dalle-deployment")).doGenerate(options: ImageModelV3CallOptions(
+        _ = try await provider.imageModel("dalle-deployment").doGenerate(options: ImageModelV4CallOptions(
             prompt: "A cute baby sea otter",
             n: 1,
             size: "1024x1024"
@@ -873,14 +851,14 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             headers: ["Custom-Provider-Header": "provider-header-value"],
             fetch: fetch
         ))
 
-        _ = try await provider.imageModel(.init(rawValue: "dalle-deployment")).doGenerate(options: ImageModelV3CallOptions(
+        _ = try await provider.imageModel("dalle-deployment").doGenerate(options: ImageModelV4CallOptions(
             prompt: "A cute baby sea otter",
             n: 1,
             size: "1024x1024",
@@ -895,7 +873,7 @@ struct AzureProviderTests {
         #expect(request.value(forHTTPHeaderField: "api-key") == "test-api-key")
         #expect(request.value(forHTTPHeaderField: "Custom-Provider-Header") == "provider-header-value")
         #expect(request.value(forHTTPHeaderField: "Custom-Request-Header") == "request-header-value")
-        #expect(request.value(forHTTPHeaderField: "User-Agent")?.contains("ai-sdk/azure") == true)
+        #expect(request.value(forHTTPHeaderField: "User-Agent")?.contains("ai-sdk-azure/") == true)
     }
 
     @Test("should use the baseURL correctly for image")
@@ -934,13 +912,13 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             baseURL: "https://test-resource.openai.azure.com/openai",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        _ = try await provider.imageModel(.init(rawValue: "dalle-deployment")).doGenerate(options: ImageModelV3CallOptions(
+        _ = try await provider.imageModel("dalle-deployment").doGenerate(options: ImageModelV4CallOptions(
             prompt: "A cute baby sea otter",
             n: 1,
             size: "1024x1024"
@@ -982,13 +960,13 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        let result = try await provider.imageModel(.init(rawValue: "dalle-deployment")).doGenerate(options: ImageModelV3CallOptions(
+        let result = try await provider.imageModel("dalle-deployment").doGenerate(options: ImageModelV4CallOptions(
             prompt: "A cute baby sea otter",
             n: 1,
             size: "1024x1024"
@@ -1037,13 +1015,13 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        _ = try await provider.imageModel(.init(rawValue: "dalle-deployment")).doGenerate(options: ImageModelV3CallOptions(
+        _ = try await provider.imageModel("dalle-deployment").doGenerate(options: ImageModelV4CallOptions(
             prompt: "A cute baby sea otter",
             n: 2,
             size: "1024x1024",
@@ -1063,20 +1041,6 @@ struct AzureProviderTests {
         #expect(requestBody["size"] as? String == "1024x1024")
         #expect(requestBody["style"] as? String == "natural")
         #expect(requestBody["response_format"] as? String == "b64_json")
-    }
-
-    @Test("imageModel method should create the same model as image method")
-    func imageModelMethodShouldCreateSameModelAsImageMethod() throws {
-        let provider = createAzure(settings: AzureProviderSettings(
-            resourceName: "test-resource",
-            apiKey: "test-api-key"
-        ))
-
-        let imageModel = try provider.imageModel(.init(rawValue: "dalle-deployment"))
-        let imageModelAlias = provider.image(.init(rawValue: "dalle-deployment"))
-
-        #expect(imageModel.provider == imageModelAlias.provider)
-        #expect(imageModel.modelId == imageModelAlias.modelId)
     }
 
     // MARK: - Responses Tests
@@ -1129,13 +1093,13 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV3CallOptions(prompt: TEST_PROMPT))
+        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV4CallOptions(prompt: TEST_PROMPT))
 
         guard let request = await capture.value(),
               let url = request.url,
@@ -1196,14 +1160,14 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             headers: ["Custom-Provider-Header": "provider-header-value"],
             fetch: fetch
         ))
 
-        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV3CallOptions(
+        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV4CallOptions(
             prompt: TEST_PROMPT,
             headers: ["Custom-Request-Header": "request-header-value"]
         ))
@@ -1216,7 +1180,7 @@ struct AzureProviderTests {
         #expect(request.value(forHTTPHeaderField: "api-key") == "test-api-key")
         #expect(request.value(forHTTPHeaderField: "Custom-Provider-Header") == "provider-header-value")
         #expect(request.value(forHTTPHeaderField: "Custom-Request-Header") == "request-header-value")
-        #expect(request.value(forHTTPHeaderField: "User-Agent")?.contains("ai-sdk/azure") == true)
+        #expect(request.value(forHTTPHeaderField: "User-Agent")?.contains("ai-sdk-azure/") == true)
     }
 
     @Test("should use the baseURL correctly for responses")
@@ -1267,13 +1231,13 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             baseURL: "https://test-resource.openai.azure.com/openai",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV3CallOptions(prompt: TEST_PROMPT))
+        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV4CallOptions(prompt: TEST_PROMPT))
 
         guard let request = await capture.value(),
               let url = request.url else {
@@ -1332,18 +1296,18 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        let prompt: LanguageModelV3Prompt = [
+        let prompt: LanguageModelV4Prompt = [
             .system(content: "You are a helpful assistant.", providerOptions: nil),
             .user(content: [.text(.init(text: "Hello"))], providerOptions: nil),
         ]
 
-        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV3CallOptions(
+        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV4CallOptions(
             prompt: prompt,
             providerOptions: ["azure": ["forceReasoning": true]]
         ))
@@ -1403,14 +1367,14 @@ struct AzureProviderTests {
             FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
         let result = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(
-            options: LanguageModelV3CallOptions(prompt: TEST_PROMPT)
+            options: LanguageModelV4CallOptions(prompt: TEST_PROMPT)
         )
 
         guard case .text(let part) = result.content.first else {
@@ -1469,20 +1433,20 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        let testPromptWithAzureFile: LanguageModelV3Prompt = [
+        let testPromptWithAzureFile: LanguageModelV4Prompt = [
             .user(content: [
                 .text(.init(text: "Analyze this image")),
                 .file(.init(data: .base64("assistant-abc123"), mediaType: "image/jpeg"))
             ], providerOptions: nil)
         ]
 
-        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV3CallOptions(prompt: testPromptWithAzureFile))
+        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV4CallOptions(prompt: testPromptWithAzureFile))
 
         guard let request = await capture.value() else {
             Issue.record("Expected to capture request")
@@ -1551,20 +1515,20 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        let testPromptWithAzurePDF: LanguageModelV3Prompt = [
+        let testPromptWithAzurePDF: LanguageModelV4Prompt = [
             .user(content: [
                 .text(.init(text: "Analyze this PDF")),
                 .file(.init(data: .base64("assistant-pdf123"), mediaType: "application/pdf"))
             ], providerOptions: nil)
         ]
 
-        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV3CallOptions(prompt: testPromptWithAzurePDF))
+        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV4CallOptions(prompt: testPromptWithAzurePDF))
 
         guard let request = await capture.value() else {
             Issue.record("Expected to capture request")
@@ -1633,20 +1597,20 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        let testPromptWithOpenAIFile: LanguageModelV3Prompt = [
+        let testPromptWithOpenAIFile: LanguageModelV4Prompt = [
             .user(content: [
                 .text(.init(text: "Analyze this image")),
                 .file(.init(data: .base64("file-abc123"), mediaType: "image/jpeg"))  // OpenAI prefix, should fall back to base64
             ], providerOptions: nil)
         ]
 
-        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV3CallOptions(prompt: testPromptWithOpenAIFile))
+        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV4CallOptions(prompt: testPromptWithOpenAIFile))
 
         guard let request = await capture.value() else {
             Issue.record("Expected to capture request")
@@ -1715,14 +1679,14 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        let fileSearchTool: LanguageModelV3Tool = .provider(
-            LanguageModelV3ProviderTool(
+        let fileSearchTool: LanguageModelV4Tool = .provider(
+            LanguageModelV4ProviderTool(
                 id: "openai.file_search",
                 name: "file_search",
                 args: [
@@ -1733,7 +1697,7 @@ struct AzureProviderTests {
             )
         )
 
-        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV3CallOptions(
+        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV4CallOptions(
             prompt: TEST_PROMPT,
             tools: [fileSearchTool]
         ))
@@ -1806,13 +1770,13 @@ struct AzureProviderTests {
             return FetchResponse(body: .data(responseData), urlResponse: response)
         }
 
-        let provider = createAzure(settings: AzureProviderSettings(
+        let provider = try createAzure(settings: AzureProviderSettings(
             resourceName: "test-resource",
             apiKey: "test-api-key",
             fetch: fetch
         ))
 
-        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV3CallOptions(
+        _ = try await provider.responses(.init(rawValue: "test-deployment")).doGenerate(options: LanguageModelV4CallOptions(
             prompt: TEST_PROMPT,
             providerOptions: ["openai": ["include": ["file_search_call.results"]]]
         ))
@@ -1834,6 +1798,52 @@ struct AzureProviderTests {
 
     @Suite("auth behavior", .serialized)
     struct AuthBehaviorTests {
+        @Test("Environment credentials and resource names resolve after model creation", arguments: ["chat", "deepseek", "speech", "transcription"])
+        func requestTimeEnvironment(service: String) async throws {
+            let names = ["AZURE_API_KEY", "AZURE_RESOURCE_NAME"]
+            let original = names.map { name in (name, getenv(name).flatMap { String(validatingCString: $0) }) }
+            defer {
+                for (name, value) in original {
+                    if let value { setenv(name, value, 1) } else { unsetenv(name) }
+                }
+            }
+            for name in names { unsetenv(name) }
+
+            actor Capture {
+                var request: URLRequest?
+                func store(_ value: URLRequest) { request = value }
+            }
+            let capture = Capture()
+            let provider = try createAzure(settings: .init(fetch: { request in
+                await capture.store(request)
+                return FetchResponse(
+                    body: .data(service == "speech" ? Data([0xff, 0xf3]) : service == "transcription" ? Data(#"{"combinedPhrases":[{"text":"ready"}]}"#.utf8) : Data(#"{"id":"chat","created":0,"model":"deployment","choices":[{"index":0,"message":{"role":"assistant","content":"ready"},"finish_reason":"stop"}]}"#.utf8)),
+                    urlResponse: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                )
+            }))
+            let generate: @Sendable () async throws -> Void
+            if service == "speech" {
+                let model = provider.speech("MAI-Voice-2")
+                generate = { _ = try await model.doGenerate(options: .init(text: "Hi")) }
+            } else if service == "transcription" {
+                let model = provider.transcription("MAI-Transcribe-2")
+                generate = { _ = try await model.doGenerate(options: .init(audio: .binary(Data([1])), mediaType: "audio/wav")) }
+            } else {
+                let model: any LanguageModelV4 = service == "deepseek" ? provider.deepseek("deployment") : provider.chat("deployment")
+                generate = { _ = try await model.doGenerate(options: .init(prompt: [])) }
+            }
+            setenv("AZURE_API_KEY", "late-key", 1)
+            setenv("AZURE_RESOURCE_NAME", "late-resource", 1)
+            try await generate()
+            let request = try #require(await capture.request)
+            let expectedURL: String
+            if service == "speech" { expectedURL = "https://late-resource.cognitiveservices.azure.com/tts/cognitiveservices/v1" }
+            else if service == "transcription" { expectedURL = "https://late-resource.cognitiveservices.azure.com/speechtotext/transcriptions:transcribe?api-version=2025-10-15" }
+            else { expectedURL = "https://late-resource.openai.azure.com/openai/v1/chat/completions?api-version=v1" }
+            #expect(request.url?.absoluteString == expectedURL)
+            #expect(request.value(forHTTPHeaderField: service == "speech" || service == "transcription" ? "Ocp-Apim-Subscription-Key" : "api-key") == "late-key")
+        }
+
         @Test("missing API key throws LoadAPIKeyError at request time")
         func missingAPIKeyThrowsAtRequestTime() async throws {
             actor RequestCapture {
@@ -1865,13 +1875,13 @@ struct AzureProviderTests {
                 return FetchResponse(body: .data(Data("{}".utf8)), urlResponse: response)
             }
 
-            let provider = createAzure(settings: AzureProviderSettings(
+            let provider = try createAzure(settings: AzureProviderSettings(
                 resourceName: "test-resource",
                 fetch: fetch
             ))
 
             do {
-                _ = try await provider("test-deployment").doGenerate(options: LanguageModelV3CallOptions(prompt: TEST_PROMPT))
+                _ = try await provider.chat("test-deployment").doGenerate(options: LanguageModelV4CallOptions(prompt: TEST_PROMPT))
                 Issue.record("Expected missing API key error")
             } catch let error as LoadAPIKeyError {
                 #expect(error.message.contains("AZURE_API_KEY environment variable"))
@@ -1913,13 +1923,13 @@ struct AzureProviderTests {
                 return FetchResponse(body: .data(Data("{}".utf8)), urlResponse: response)
             }
 
-            let provider = createAzure(settings: AzureProviderSettings(
+            let provider = try createAzure(settings: AzureProviderSettings(
                 apiKey: "test-api-key",
                 fetch: fetch
             ))
 
             do {
-                _ = try await provider("test-deployment").doGenerate(options: LanguageModelV3CallOptions(prompt: TEST_PROMPT))
+                _ = try await provider.chat("test-deployment").doGenerate(options: LanguageModelV4CallOptions(prompt: TEST_PROMPT))
                 Issue.record("Expected missing resourceName error")
             } catch let error as LoadSettingError {
                 #expect(error.message.contains("AZURE_RESOURCE_NAME environment variable"))

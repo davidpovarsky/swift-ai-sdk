@@ -26,79 +26,39 @@ public struct CerebrasProviderSettings: Sendable {
 
 /// Cerebras provider implementation backed by the OpenAI-compatible chat client.
 /// Mirrors `packages/cerebras/src/cerebras-provider.ts`.
-public final class CerebrasProvider: ProviderV3 {
-    private let chatFactory: @Sendable (CerebrasChatModelId) -> OpenAICompatibleChatLanguageModel
+public final class CerebrasProvider: ProviderV4 {
+    private let chatFactory: @Sendable (CerebrasChatModelId) -> CerebrasChatLanguageModel
 
-    init(chatFactory: @escaping @Sendable (CerebrasChatModelId) -> OpenAICompatibleChatLanguageModel) {
+    init(chatFactory: @escaping @Sendable (CerebrasChatModelId) -> CerebrasChatLanguageModel) {
         self.chatFactory = chatFactory
     }
 
-    public func languageModel(modelId: String) throws -> any LanguageModelV3 {
+    public func languageModel(modelId: String) throws -> any LanguageModelV4 {
         chatFactory(CerebrasChatModelId(rawValue: modelId))
     }
 
-    public func chatModel(modelId: String) throws -> any LanguageModelV3 {
+    public func chatModel(modelId: String) throws -> any LanguageModelV4 {
         chatFactory(CerebrasChatModelId(rawValue: modelId))
     }
 
-    public func textEmbeddingModel(modelId: String) throws -> any EmbeddingModelV3<String> {
-        throw NoSuchModelError(modelId: modelId, modelType: .textEmbeddingModel)
+    public func embeddingModel(modelId: String) throws -> any EmbeddingModelV4 {
+        throw NoSuchModelError(modelId: modelId, modelType: .embeddingModel)
     }
 
-    public func imageModel(modelId: String) throws -> any ImageModelV3 {
+    public func imageModel(modelId: String) throws -> any ImageModelV4 {
         throw NoSuchModelError(modelId: modelId, modelType: .imageModel)
     }
 
-    public func callAsFunction(_ modelId: String) throws -> any LanguageModelV3 {
-        try languageModel(modelId: modelId)
+    public func callAsFunction(_ modelId: String) -> CerebrasChatLanguageModel {
+        chatFactory(CerebrasChatModelId(rawValue: modelId))
     }
 
-    public func chat(_ modelId: CerebrasChatModelId) -> OpenAICompatibleChatLanguageModel {
+    public func chat(_ modelId: CerebrasChatModelId) -> CerebrasChatLanguageModel {
         chatFactory(modelId)
     }
 
-    public func languageModel(_ modelId: CerebrasChatModelId) -> OpenAICompatibleChatLanguageModel {
+    public func languageModel(_ modelId: CerebrasChatModelId) -> CerebrasChatLanguageModel {
         chatFactory(modelId)
-    }
-}
-
-private func defaultCerebrasFetchFunction() -> FetchFunction {
-    { request in
-        let session = URLSession.shared
-
-        if #available(macOS 12.0, iOS 15.0, tvOS 15.0, watchOS 8.0, *) {
-            let (bytes, response) = try await session.bytes(for: request)
-            let stream = AsyncThrowingStream<Data, Error> { continuation in
-                Task {
-                    var buffer = Data()
-                    buffer.reserveCapacity(16_384)
-
-                    do {
-                        for try await byte in bytes {
-                            buffer.append(byte)
-
-                            if buffer.count >= 16_384 {
-                                continuation.yield(buffer)
-                                buffer.removeAll(keepingCapacity: true)
-                            }
-                        }
-
-                        if !buffer.isEmpty {
-                            continuation.yield(buffer)
-                        }
-
-                        continuation.finish()
-                    } catch {
-                        continuation.finish(throwing: error)
-                    }
-                }
-            }
-
-            return FetchResponse(body: .stream(stream), urlResponse: response)
-        } else {
-            let (data, response) = try await session.data(for: request)
-            return FetchResponse(body: .data(data), urlResponse: response)
-        }
     }
 }
 
@@ -106,7 +66,7 @@ private func createCerebrasAuthFetch(
     apiKey: String?,
     customFetch: FetchFunction?
 ) -> FetchFunction {
-    let baseFetch = customFetch ?? defaultCerebrasFetchFunction()
+    let baseFetch = customFetch ?? defaultFetchFunction()
 
     return { request in
         var modified = request
@@ -128,7 +88,25 @@ private func createCerebrasAuthFetch(
     }
 }
 
-public func createCerebrasProvider(settings: CerebrasProviderSettings = .init()) -> CerebrasProvider {
+private func transformCerebrasRequestBody(_ args: [String: JSONValue], _ warnings: inout [SharedV4Warning]) -> [String: JSONValue] {
+    var result = args
+    for (from, to) in [("max_tokens", "max_completion_tokens"), ("parallelToolCalls", "parallel_tool_calls"),
+                       ("topLogprobs", "top_logprobs"), ("logitBias", "logit_bias"), ("serviceTier", "service_tier"),
+                       ("reasoningFormat", "reasoning_format"), ("promptCacheKey", "prompt_cache_key")] {
+        if let value = result.removeValue(forKey: from) { result[to] = value }
+    }
+    if case .array(let messages) = args["messages"] {
+        result["messages"] = .array(messages.map { message in
+            guard case .object(var value) = message, value["role"] == "assistant",
+                  let reasoning = value.removeValue(forKey: "reasoning_content") else { return message }
+            if value["reasoning"] == nil { value["reasoning"] = reasoning }
+            return .object(value)
+        })
+    }
+    return result
+}
+
+public func createCerebras(settings: CerebrasProviderSettings = .init()) -> CerebrasProvider {
     let baseURL = withoutTrailingSlash(settings.baseURL) ?? "https://api.cerebras.ai/v1"
 
     let headersClosure: @Sendable () -> [String: String] = {
@@ -140,7 +118,7 @@ public func createCerebrasProvider(settings: CerebrasProviderSettings = .init())
             }
         }
 
-        let withUA = withUserAgentSuffix(headers, "ai-sdk/cerebras/\(CEREBRAS_PROVIDER_VERSION)")
+        let withUA = withUserAgentSuffix(headers, "ai-sdk-cerebras/\(CEREBRAS_PROVIDER_VERSION)")
         return withUA
     }
 
@@ -149,16 +127,17 @@ public func createCerebrasProvider(settings: CerebrasProviderSettings = .init())
         customFetch: settings.fetch
     )
 
-    let chatFactory: @Sendable (CerebrasChatModelId) -> OpenAICompatibleChatLanguageModel = { modelId in
-        OpenAICompatibleChatLanguageModel(
-            modelId: OpenAICompatibleChatModelId(rawValue: modelId.rawValue),
+    let chatFactory: @Sendable (CerebrasChatModelId) -> CerebrasChatLanguageModel = { modelId in
+        CerebrasChatLanguageModel(
+            modelId: modelId,
             config: OpenAICompatibleChatConfig(
                 provider: "cerebras.chat",
                 headers: headersClosure,
                 url: { options in "\(baseURL)\(options.path)" },
                 fetch: fetch,
                 errorConfiguration: cerebrasErrorConfiguration,
-                supportsStructuredOutputs: true
+                supportsStructuredOutputs: true,
+                transformRequestBody: transformCerebrasRequestBody
             )
         )
     }
@@ -166,10 +145,6 @@ public func createCerebrasProvider(settings: CerebrasProviderSettings = .init())
     return CerebrasProvider(chatFactory: chatFactory)
 }
 
-/// Alias matching upstream naming (`createCerebras`).
-public func createCerebras(settings: CerebrasProviderSettings = .init()) -> CerebrasProvider {
-    createCerebrasProvider(settings: settings)
-}
 
 /// Default Cerebras provider instance (`export const cerebras = createCerebras()`).
-public let cerebras: CerebrasProvider = createCerebrasProvider()
+public let cerebras: CerebrasProvider = createCerebras()

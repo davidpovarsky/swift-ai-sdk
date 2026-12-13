@@ -2,6 +2,9 @@ import Foundation
 import AISDKProvider
 import AISDKProviderUtils
 
+/// Callback for embedding operation lifecycle events.
+public typealias EmbedCallback<Event: Sendable> = @Sendable (Event) async throws -> Void
+
 /**
  Embed a single value using an embedding model.
 
@@ -9,15 +12,20 @@ import AISDKProviderUtils
  */
 @available(macOS 13.0, iOS 16.0, watchOS 9.0, tvOS 16.0, *)
 public func embed(
-    model modelArg: EmbeddingModel,
+    model modelArg: any EmbeddingModelConvertible,
     value: String,
+    dimensions: Int? = nil,
     providerOptions: ProviderOptions? = nil,
     maxRetries: Int? = nil,
     abortSignal: (@Sendable () -> Bool)? = nil,
     headers: [String: String]? = nil,
-    experimentalTelemetry telemetry: TelemetrySettings? = nil
+    telemetry: TelemetryOptions? = nil,
+    runtimeContext: Context = [:],
+    onStart: EmbedCallback<EmbedStartEvent<String>>? = nil,
+    onEnd: EmbedCallback<EmbedEndEvent<String, Embedding>>? = nil
 ) async throws -> DefaultEmbedResult<String> {
-    let model = try resolveEmbeddingModelV4(modelArg)
+    try validateEmbeddingDimensions(dimensions)
+    let model = try resolveEmbeddingModel(modelArg)
 
     let preparedRetries = try prepareRetries(
         maxRetries: maxRetries,
@@ -29,109 +37,74 @@ public func embed(
         "ai/\(VERSION)"
     )
 
-    var telemetrySettings = CallSettings()
-    telemetrySettings.maxRetries = preparedRetries.maxRetries
+    let generateCallId = try createIDGenerator(prefix: "call", size: 24)
+    let callId = generateCallId()
+    let dispatcher = TelemetryDispatcher(telemetry: telemetry)
 
-    let baseTelemetryAttributes = getBaseTelemetryAttributes(
-        model: TelemetryModelInfo(modelId: model.modelId, provider: model.provider),
-        settings: telemetrySettings,
-        telemetry: telemetry,
-        headers: headersWithUserAgent
+    let startEvent = EmbedStartEvent(
+        runtimeContext: runtimeContext, callId: callId, operationId: "ai.embed",
+        provider: model.provider, modelId: model.modelId, value: value,
+        dimensions: dimensions, maxRetries: preparedRetries.maxRetries,
+        headers: headersWithUserAgent, providerOptions: providerOptions
+    )
+    await notify(
+        invoke(onStart, with: startEvent),
+        { await dispatcher.onStart(.embed(startEvent)) }
     )
 
-    let tracer = getTracer(
-        isEnabled: telemetry?.isEnabled ?? false,
-        tracer: telemetry?.tracer
-    )
-
-    let outerAttributeDescriptors = makeEmbedTelemetryAttributes(
-        operationId: "ai.embed",
-        telemetry: telemetry,
-        baseAttributes: baseTelemetryAttributes,
-        additional: [
-            "ai.value": .input {
-                .string(embedTelemetryJSONString(from: value))
-            }
-        ]
-    )
-
-    let outerAttributes = try await selectTelemetryAttributes(
-        telemetry: telemetry,
-        attributes: outerAttributeDescriptors
-    )
-
-    return try await recordSpan(
-        name: "ai.embed",
-        tracer: tracer,
-        attributes: outerAttributes
-    ) { span in
+    do {
         let (embedding, usage, warnings, providerMetadata, providerResponse) = try await preparedRetries.retry.call {
-            try await recordSpan(
-                name: "ai.embed.doEmbed",
-                tracer: tracer,
-                attributes: try await selectTelemetryAttributes(
-                    telemetry: telemetry,
-                    attributes: makeEmbedTelemetryAttributes(
-                        operationId: "ai.embed.doEmbed",
-                        telemetry: telemetry,
-                        baseAttributes: baseTelemetryAttributes,
-                        additional: [
-                            "ai.values": .input {
-                                .stringArray(embedTelemetryJSONStringArray(from: [value as Any]))
-                            }
-                        ]
-                    )
+            let embedCallId = generateCallId()
+            await dispatcher.onEmbedStart(EmbeddingModelCallStartEvent(
+                callId: callId, embedCallId: embedCallId, operationId: "ai.embed.doEmbed",
+                provider: model.provider, modelId: model.modelId, values: [value], dimensions: dimensions
+            ))
+
+            let modelResponse = try await model.doEmbed(
+                options: EmbeddingModelV4CallOptions(
+                    values: [value],
+                    dimensions: dimensions,
+                    abortSignal: abortSignal,
+                    providerOptions: providerOptions,
+                    headers: headersWithUserAgent
                 )
-            ) { doEmbedSpan in
-                let modelResponse = try await model.doEmbed(
-                    options: EmbeddingModelV4CallOptions(
-                        values: [value],
-                        abortSignal: abortSignal,
-                        providerOptions: providerOptions,
-                        headers: headersWithUserAgent
-                    )
-                )
+            )
+            let usage = makeEmbeddingUsage(from: modelResponse.usage)
 
-                let embedding = modelResponse.embeddings.first ?? []
-                let usage = makeEmbeddingUsage(from: modelResponse.usage)
+            await dispatcher.onEmbedEnd(EmbeddingModelCallEndEvent(
+                callId: callId, embedCallId: embedCallId, operationId: "ai.embed.doEmbed",
+                provider: model.provider, modelId: model.modelId, values: [value],
+                embeddings: modelResponse.embeddings, usage: usage
+            ))
 
-                let innerAttributes = try await selectTelemetryAttributes(
-                    telemetry: telemetry,
-                    attributes: [
-                        "ai.embeddings": .output {
-                            .stringArray(
-                                embedTelemetryJSONStringArray(from: modelResponse.embeddings.map { $0 as Any })
-                            )
-                        },
-                        "ai.usage.tokens": .value(.int(usage.tokens))
-                    ]
-                )
-
-                doEmbedSpan.setAttributes(innerAttributes)
-
-                return (
-                    embedding,
-                    usage,
-                    modelResponse.warnings,
-                    modelResponse.providerMetadata,
-                    modelResponse.response
+            guard let embedding = modelResponse.embeddings.first else {
+                throw InvalidResponseDataError(
+                    data: modelResponse.embeddings,
+                    message: "No embedding generated."
                 )
             }
+
+            return (
+                embedding,
+                usage,
+                modelResponse.warnings,
+                modelResponse.providerMetadata,
+                modelResponse.response
+            )
         }
 
         logWarnings(warnings.map { .embeddingModel($0) })
 
-        let outerResultAttributes = try await selectTelemetryAttributes(
-            telemetry: telemetry,
-            attributes: [
-                "ai.embedding": .output {
-                    .string(embedTelemetryJSONString(from: embedding))
-                },
-                "ai.usage.tokens": .value(.int(usage.tokens))
-            ]
+        let endEvent = EmbedEndEvent(
+            runtimeContext: runtimeContext, callId: callId, operationId: "ai.embed",
+            provider: model.provider, modelId: model.modelId, value: value,
+            embedding: embedding, usage: usage, warnings: warnings,
+            providerMetadata: providerMetadata, response: .single(providerResponse)
         )
-
-        span.setAttributes(outerResultAttributes)
+        await notify(
+            invoke(onEnd, with: endEvent),
+            { await dispatcher.onEnd(.embed(endEvent)) }
+        )
 
         return DefaultEmbedResult(
             value: value,
@@ -141,70 +114,9 @@ public func embed(
             providerMetadata: providerMetadata,
             response: providerResponse
         )
+    } catch {
+        await dispatcher.onError(callId: callId, error: error)
+        throw error
     }
 }
 
-// MARK: - Convenience overloads (DX parity with TS)
-
-@available(macOS 13.0, iOS 16.0, watchOS 9.0, tvOS 16.0, *)
-public func embed(
-    model: any EmbeddingModelV4,
-    value: String,
-    providerOptions: ProviderOptions? = nil,
-    maxRetries: Int? = nil,
-    abortSignal: (@Sendable () -> Bool)? = nil,
-    headers: [String: String]? = nil,
-    experimentalTelemetry telemetry: TelemetrySettings? = nil
-) async throws -> DefaultEmbedResult<String> {
-    try await embed(
-        model: .v4(model),
-        value: value,
-        providerOptions: providerOptions,
-        maxRetries: maxRetries,
-        abortSignal: abortSignal,
-        headers: headers,
-        experimentalTelemetry: telemetry
-    )
-}
-
-@available(macOS 13.0, iOS 16.0, watchOS 9.0, tvOS 16.0, *)
-public func embed(
-    model: any EmbeddingModelV3<String>,
-    value: String,
-    providerOptions: ProviderOptions? = nil,
-    maxRetries: Int? = nil,
-    abortSignal: (@Sendable () -> Bool)? = nil,
-    headers: [String: String]? = nil,
-    experimentalTelemetry telemetry: TelemetrySettings? = nil
-) async throws -> DefaultEmbedResult<String> {
-    try await embed(
-        model: .v3(model),
-        value: value,
-        providerOptions: providerOptions,
-        maxRetries: maxRetries,
-        abortSignal: abortSignal,
-        headers: headers,
-        experimentalTelemetry: telemetry
-    )
-}
-
-@available(macOS 13.0, iOS 16.0, watchOS 9.0, tvOS 16.0, *)
-public func embed(
-    model: any EmbeddingModelV2<String>,
-    value: String,
-    providerOptions: ProviderOptions? = nil,
-    maxRetries: Int? = nil,
-    abortSignal: (@Sendable () -> Bool)? = nil,
-    headers: [String: String]? = nil,
-    experimentalTelemetry telemetry: TelemetrySettings? = nil
-) async throws -> DefaultEmbedResult<String> {
-    try await embed(
-        model: .v2(model),
-        value: value,
-        providerOptions: providerOptions,
-        maxRetries: maxRetries,
-        abortSignal: abortSignal,
-        headers: headers,
-        experimentalTelemetry: telemetry
-    )
-}

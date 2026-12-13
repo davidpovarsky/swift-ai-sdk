@@ -12,6 +12,15 @@ public struct AnthropicCodeExecution20250825OutputFile: Codable, Equatable, Send
         case type
         case fileId = "file_id"
     }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        type = try container.decode(String.self, forKey: .type)
+        fileId = try container.decode(String.self, forKey: .fileId)
+        guard type == "code_execution_output" || type == "bash_code_execution_output" else {
+            throw DecodingError.dataCorruptedError(forKey: .type, in: container, debugDescription: "Unknown code execution file type")
+        }
+    }
 }
 
 public struct AnthropicCodeExecution20250825CodeExecutionResult: Codable, Equatable, Sendable {
@@ -35,7 +44,10 @@ public struct AnthropicCodeExecution20250825CodeExecutionResult: Codable, Equata
         stdout = try container.decode(String.self, forKey: .stdout)
         stderr = try container.decode(String.self, forKey: .stderr)
         returnCode = try container.decode(Int.self, forKey: .returnCode)
-        content = try container.decodeIfPresent([AnthropicCodeExecution20250825OutputFile].self, forKey: .content) ?? []
+        content = container.contains(.content) ? try container.decode([AnthropicCodeExecution20250825OutputFile].self, forKey: .content) : []
+        guard type == "code_execution_result", content.allSatisfy({ $0.type == "code_execution_output" }) else {
+            throw DecodingError.dataCorruptedError(forKey: .type, in: container, debugDescription: "Expected code execution result and files")
+        }
     }
 }
 
@@ -53,6 +65,18 @@ public struct AnthropicCodeExecution20250825BashResult: Codable, Equatable, Send
         case stderr
         case returnCode = "return_code"
     }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        type = try container.decode(String.self, forKey: .type)
+        content = try container.decode([AnthropicCodeExecution20250825OutputFile].self, forKey: .content)
+        stdout = try container.decode(String.self, forKey: .stdout)
+        stderr = try container.decode(String.self, forKey: .stderr)
+        returnCode = try container.decode(Int.self, forKey: .returnCode)
+        guard type == "bash_code_execution_result", content.allSatisfy({ $0.type == "bash_code_execution_output" }) else {
+            throw DecodingError.dataCorruptedError(forKey: .type, in: container, debugDescription: "Expected bash code execution result and files")
+        }
+    }
 }
 
 public struct AnthropicCodeExecution20250825ToolError: Codable, Equatable, Sendable {
@@ -62,6 +86,15 @@ public struct AnthropicCodeExecution20250825ToolError: Codable, Equatable, Senda
     enum CodingKeys: String, CodingKey {
         case type
         case errorCode = "error_code"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        type = try container.decode(String.self, forKey: .type)
+        errorCode = try container.decode(String.self, forKey: .errorCode)
+        guard type == "bash_code_execution_tool_result_error" || type == "text_editor_code_execution_tool_result_error" else {
+            throw DecodingError.dataCorruptedError(forKey: .type, in: container, debugDescription: "Unknown code execution error type")
+        }
     }
 }
 
@@ -87,6 +120,9 @@ public struct AnthropicCodeExecution20250825TextEditorViewResult: Codable, Equat
         type = try container.decode(String.self, forKey: .type)
         content = try container.decode(String.self, forKey: .content)
         fileType = try container.decode(String.self, forKey: .fileType)
+        guard type == "text_editor_code_execution_view_result" else {
+            throw DecodingError.dataCorruptedError(forKey: .type, in: container, debugDescription: "Expected text editor view result")
+        }
 
         guard container.contains(.numLines) else {
             throw DecodingError.keyNotFound(
@@ -121,6 +157,15 @@ public struct AnthropicCodeExecution20250825TextEditorCreateResult: Codable, Equ
         case type
         case isFileUpdate = "is_file_update"
     }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        type = try container.decode(String.self, forKey: .type)
+        isFileUpdate = try container.decode(Bool.self, forKey: .isFileUpdate)
+        guard type == "text_editor_code_execution_create_result" else {
+            throw DecodingError.dataCorruptedError(forKey: .type, in: container, debugDescription: "Expected text editor create result")
+        }
+    }
 }
 
 public struct AnthropicCodeExecution20250825TextEditorStrReplaceResult: Codable, Equatable, Sendable {
@@ -143,6 +188,9 @@ public struct AnthropicCodeExecution20250825TextEditorStrReplaceResult: Codable,
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         type = try container.decode(String.self, forKey: .type)
+        guard type == "text_editor_code_execution_str_replace_result" else {
+            throw DecodingError.dataCorruptedError(forKey: .type, in: container, debugDescription: "Expected text editor replacement result")
+        }
 
         guard container.contains(.lines) else {
             throw DecodingError.keyNotFound(
@@ -256,7 +304,7 @@ private let anthropicCodeExecution20250825OutputBranches: [JSONValue] = [
                 "type": .object(["const": .string("code_execution_result")]),
                 "stdout": .object(["type": .string("string")]),
                 "stderr": .object(["type": .string("string")]),
-                "return_code": .object(["type": .string("number")]),
+                "return_code": .object(["type": .string("integer")]),
                 "content": .object([
                     "type": .string("array"),
                     "items": .object([
@@ -292,7 +340,7 @@ private let anthropicCodeExecution20250825OutputBranches: [JSONValue] = [
                 ]),
                 "stdout": .object(["type": .string("string")]),
                 "stderr": .object(["type": .string("string")]),
-                "return_code": .object(["type": .string("number")]),
+                "return_code": .object(["type": .string("integer")]),
             ]),
             "required": .array([
                 .string("type"),
@@ -330,9 +378,9 @@ private let anthropicCodeExecution20250825OutputBranches: [JSONValue] = [
                 "type": .object(["const": .string("text_editor_code_execution_view_result")]),
                 "content": .object(["type": .string("string")]),
                 "file_type": .object(["type": .string("string")]),
-                "num_lines": .object(["type": .array([.string("number"), .string("null")])]),
-                "start_line": .object(["type": .array([.string("number"), .string("null")])]),
-                "total_lines": .object(["type": .array([.string("number"), .string("null")])]),
+                "num_lines": .object(["type": .array([.string("integer"), .string("null")])]),
+                "start_line": .object(["type": .array([.string("integer"), .string("null")])]),
+                "total_lines": .object(["type": .array([.string("integer"), .string("null")])]),
             ]),
             "required": .array([
                 .string("type"),
@@ -363,10 +411,10 @@ private let anthropicCodeExecution20250825OutputBranches: [JSONValue] = [
                     "type": .array([.string("array"), .string("null")]),
                     "items": .object(["type": .string("string")]),
                 ]),
-                "new_lines": .object(["type": .array([.string("number"), .string("null")])]),
-                "new_start": .object(["type": .array([.string("number"), .string("null")])]),
-                "old_lines": .object(["type": .array([.string("number"), .string("null")])]),
-                "old_start": .object(["type": .array([.string("number"), .string("null")])]),
+                "new_lines": .object(["type": .array([.string("integer"), .string("null")])]),
+                "new_start": .object(["type": .array([.string("integer"), .string("null")])]),
+                "old_lines": .object(["type": .array([.string("integer"), .string("null")])]),
+                "old_start": .object(["type": .array([.string("integer"), .string("null")])]),
             ]),
             "required": .array([
                 .string("type"),
@@ -387,7 +435,7 @@ private let anthropicCodeExecution20250825OutputJSONSchema: JSONValue = .object(
 
 // MARK: - Tool definition
 
-private let anthropicCodeExecution20250825InputSchema = FlexibleSchema(
+public let anthropicCodeExecution20250825InputSchema = FlexibleSchema(
     jsonSchema(
         .object([
             "type": .string("object"),
@@ -454,11 +502,9 @@ private let anthropicCodeExecution20250825InputSchema = FlexibleSchema(
     )
 )
 
-private let anthropicCodeExecution20250825ToolOutputSchema = FlexibleSchema(
-    jsonSchema(anthropicCodeExecution20250825OutputJSONSchema)
-)
+private let anthropicCodeExecution20250825ToolOutputSchema = codeExecutionSchema(anthropicCodeExecution20250825OutputJSONSchema)
 
-private let anthropicCodeExecution20250825Factory = createProviderToolFactoryWithOutputSchema(
+private let anthropicCodeExecution20250825Factory = createProviderExecutedToolFactory(
     id: "anthropic.code_execution_20250825",
     name: "code_execution",
     inputSchema: anthropicCodeExecution20250825InputSchema,
@@ -467,8 +513,8 @@ private let anthropicCodeExecution20250825Factory = createProviderToolFactoryWit
 )
 
 @discardableResult
-public func anthropicCodeExecution20250825() -> Tool {
-    anthropicCodeExecution20250825Factory(ProviderToolFactoryWithOutputSchemaOptions(args: [:]))
+public func anthropicCodeExecution20250825(_ options: ProviderExecutedToolFactoryOptions = .init()) -> Tool {
+    anthropicCodeExecution20250825Factory(options)
 }
 
 private let anthropicCodeExecution20260120OutputJSONSchema: JSONValue = .object([
@@ -480,7 +526,7 @@ private let anthropicCodeExecution20260120OutputJSONSchema: JSONValue = .object(
                 "type": .object(["const": .string("encrypted_code_execution_result")]),
                 "encrypted_stdout": .object(["type": .string("string")]),
                 "stderr": .object(["type": .string("string")]),
-                "return_code": .object(["type": .string("number")]),
+                "return_code": .object(["type": .string("integer")]),
                 "content": .object([
                     "type": .string("array"),
                     "items": .object([
@@ -505,15 +551,13 @@ private let anthropicCodeExecution20260120OutputJSONSchema: JSONValue = .object(
     ] + anthropicCodeExecution20250825OutputBranches),
 ])
 
-public let anthropicCodeExecution20260120OutputSchema = FlexibleSchema(
-    jsonSchema(anthropicCodeExecution20260120OutputJSONSchema)
-)
+public let anthropicCodeExecution20260120OutputSchema = codeExecutionSchema(anthropicCodeExecution20260120OutputJSONSchema)
 
-private let anthropicCodeExecution20260120ToolOutputSchema = FlexibleSchema(
-    jsonSchema(anthropicCodeExecution20260120OutputJSONSchema)
-)
+private let anthropicCodeExecution20260120ToolOutputSchema = codeExecutionSchema(anthropicCodeExecution20260120OutputJSONSchema)
 
-private let anthropicCodeExecution20260120Factory = createProviderToolFactoryWithOutputSchema(
+public let anthropicCodeExecution20260120InputSchema = anthropicCodeExecution20250825InputSchema
+
+private let anthropicCodeExecution20260120Factory = createProviderExecutedToolFactory(
     id: "anthropic.code_execution_20260120",
     name: "code_execution",
     inputSchema: anthropicCodeExecution20250825InputSchema,
@@ -522,6 +566,6 @@ private let anthropicCodeExecution20260120Factory = createProviderToolFactoryWit
 )
 
 @discardableResult
-public func anthropicCodeExecution20260120() -> Tool {
-    anthropicCodeExecution20260120Factory(ProviderToolFactoryWithOutputSchemaOptions(args: [:]))
+public func anthropicCodeExecution20260120(_ options: ProviderExecutedToolFactoryOptions = .init()) -> Tool {
+    anthropicCodeExecution20260120Factory(options)
 }

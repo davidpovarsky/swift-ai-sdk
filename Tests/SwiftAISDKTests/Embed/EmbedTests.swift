@@ -2,6 +2,7 @@ import AISDKProvider
 import AISDKProviderUtils
 import Foundation
 import Testing
+import GatewayProvider
 
 @testable import SwiftAISDK
 
@@ -13,15 +14,96 @@ struct EmbedTests {
     private let dummyEmbedding: Embedding = [0.1, 0.2, 0.3]
     private let testValue = "sunny day at the beach"
 
+    @Test("dimensions and runtime callbacks describe the same embedding operation")
+    func dimensionsAndCallbacks() async throws {
+        actor Events {
+            var phases: [String] = []
+            func append(_ phase: String) { phases.append(phase) }
+        }
+        let events = Events()
+        let model = TestEmbeddingModelV4 { options in
+            await events.append("model")
+            return EmbeddingModelV4Result(embeddings: [Array(repeating: 1, count: options.dimensions ?? 0)])
+        }
+        let result = try await embed(
+            model: model, value: "hello", dimensions: 2,
+            runtimeContext: ["requestId": "request-1"],
+            onStart: { event in
+                #expect(event.runtimeContext["requestId"] == .string("request-1"))
+                #expect(event.dimensions == 2)
+                await events.append("start")
+                throw CancellationError()
+            },
+            onEnd: { event in
+                #expect(event.embedding == [1, 1])
+                #expect(event.usage.tokens == 0)
+                await events.append("end")
+                throw CancellationError()
+            }
+        )
+        #expect(result.embedding == [1, 1])
+        #expect(result.usage.tokens == 0)
+        #expect(await events.phases == ["start", "model", "end"])
+    }
+
+    @Test("stored embedding usage that is fractional or beyond Int decodes as unreported")
+    func decodesUnrepresentableUsageAsUnreported() throws {
+        func decode(_ json: String) throws -> Int {
+            try JSONDecoder().decode(EmbeddingModelUsage.self, from: Data(json.utf8)).tokens
+        }
+        #expect(try decode(#"{"tokens":12}"#) == 12)
+        #expect(try decode(#"{"tokens":1.5}"#) == 0)
+        #expect(try decode(#"{"tokens":1e30}"#) == 0)
+        #expect(try decode(#"{"tokens":null}"#) == 0)
+    }
+
+    @Test("retryable gateway failures retry to a generated embedding")
+    func retriesGatewayFailure() async throws {
+        actor Attempts {
+            var count = 0
+            func next() -> Int { count += 1; return count }
+        }
+        let attempts = Attempts()
+        let model = TestEmbeddingModelV4 { _ in
+            if await attempts.next() == 1 {
+                throw GatewayRateLimitError(cause: APICallError(
+                    message: "rate limit", url: "https://example.com/embed", requestBodyValues: nil,
+                    statusCode: 429, responseHeaders: ["retry-after-ms": "0"]
+                ))
+            }
+            return EmbeddingModelV4Result(embeddings: [[1]])
+        }
+        let result = try await embed(model: model, value: "hello", maxRetries: 1)
+        #expect(result.embedding == [1])
+    }
+
+    @Test("unsupported model specifications are rejected before generation")
+    func rejectsUnsupportedSpecification() async throws {
+        let model = TestEmbeddingModelV4(specificationVersion: "v1") { _ in
+            EmbeddingModelV4Result(embeddings: [[1]])
+        }
+        await #expect(throws: UnsupportedModelVersionError.self) {
+            _ = try await embed(model: model, value: "hello")
+        }
+    }
+
+    @Test("missing embedding is an invalid provider response")
+    func missingEmbedding() async throws {
+        let model = TestEmbeddingModelV4 { _ in EmbeddingModelV4Result(embeddings: []) }
+        await #expect(throws: InvalidResponseDataError.self) {
+            _ = try await embed(model: model, value: "hello")
+        }
+    }
+
     @Test("result.embedding should match model output")
     func resultEmbeddingMatches() async throws {
-        let model = TestEmbeddingModelV3<String> { options in
+        let model = TestEmbeddingModelV4 { options in
             #expect(options.values == [testValue])
-            return EmbeddingModelV3DoEmbedResult(embeddings: [dummyEmbedding])
+            return EmbeddingModelV4Result(embeddings: [dummyEmbedding])
         }
 
         let result = try await embed(
-            model: .v3(model),
+            model: model,
             value: testValue
         )
 
@@ -30,20 +112,20 @@ struct EmbedTests {
 
     @Test("result.response should include provider response")
     func resultIncludesResponse() async throws {
-        let response = EmbeddingModelV3ResponseInfo(
+        let response = EmbeddingModelV4ResponseInfo(
             headers: ["foo": "bar"],
             body: ["foo": "bar"]
         )
 
-        let model = TestEmbeddingModelV3<String> { _ in
-            EmbeddingModelV3DoEmbedResult(
+        let model = TestEmbeddingModelV4 { _ in
+            EmbeddingModelV4Result(
                 embeddings: [dummyEmbedding],
                 response: response
             )
         }
 
         let result = try await embed(
-            model: .v3(model),
+            model: model,
             value: testValue
         )
 
@@ -54,12 +136,12 @@ struct EmbedTests {
 
     @Test("result.value echoes input")
     func resultIncludesValue() async throws {
-        let model = TestEmbeddingModelV3<String> { _ in
-            EmbeddingModelV3DoEmbedResult(embeddings: [dummyEmbedding])
+        let model = TestEmbeddingModelV4 { _ in
+            EmbeddingModelV4Result(embeddings: [dummyEmbedding])
         }
 
         let result = try await embed(
-            model: .v3(model),
+            model: model,
             value: testValue
         )
 
@@ -68,15 +150,15 @@ struct EmbedTests {
 
     @Test("result.usage reflects provider usage")
     func resultIncludesUsage() async throws {
-        let model = TestEmbeddingModelV3<String> { _ in
-            EmbeddingModelV3DoEmbedResult(
+        let model = TestEmbeddingModelV4 { _ in
+            EmbeddingModelV4Result(
                 embeddings: [dummyEmbedding],
-                usage: EmbeddingModelV3Usage(tokens: 10)
+                usage: EmbeddingModelV4Usage(tokens: 10)
             )
         }
 
         let result = try await embed(
-            model: .v3(model),
+            model: model,
             value: testValue
         )
 
@@ -91,15 +173,15 @@ struct EmbedTests {
             ]
         ]
 
-        let model = TestEmbeddingModelV3<String> { _ in
-            EmbeddingModelV3DoEmbedResult(
+        let model = TestEmbeddingModelV4 { _ in
+            EmbeddingModelV4Result(
                 embeddings: [dummyEmbedding],
                 providerMetadata: providerMetadata
             )
         }
 
         let result = try await embed(
-            model: .v3(model),
+            model: model,
             value: testValue
         )
 
@@ -135,7 +217,7 @@ struct EmbedTests {
         }
 
         let result = try await embed(
-            model: .v4(model),
+            model: model,
             value: testValue,
             providerOptions: expectedOptions,
             headers: ["custom-request-header": "request-header-value"]
@@ -161,13 +243,13 @@ struct EmbedTests {
     func headersOptionIsForwarded() async throws {
         let capturedHeaders = HeadersCapture()
 
-        let model = TestEmbeddingModelV3<String> { options in
+        let model = TestEmbeddingModelV4 { options in
             await capturedHeaders.set(options.headers)
-            return EmbeddingModelV3DoEmbedResult(embeddings: [dummyEmbedding])
+            return EmbeddingModelV4Result(embeddings: [dummyEmbedding])
         }
 
         let result = try await embed(
-            model: .v3(model),
+            model: model,
             value: testValue,
             headers: ["custom-request-header": "request-header-value"]
         )
@@ -187,13 +269,13 @@ struct EmbedTests {
             "aProvider": ["someKey": .string("someValue")]
         ]
 
-        let model = TestEmbeddingModelV3<String> { options in
+        let model = TestEmbeddingModelV4 { options in
             #expect(options.providerOptions == expectedOptions)
-            return EmbeddingModelV3DoEmbedResult(embeddings: [[1, 2, 3]])
+            return EmbeddingModelV4Result(embeddings: [[1, 2, 3]])
         }
 
         let result = try await embed(
-            model: .v3(model),
+            model: model,
             value: "test-input",
             providerOptions: expectedOptions
         )
@@ -207,13 +289,12 @@ struct EmbedTests {
 
         _ =
             try await embed(
-                model: .v3(
-                    TestEmbeddingModelV3<String> { _ in
-                        EmbeddingModelV3DoEmbedResult(embeddings: [dummyEmbedding])
-                    }
-                ),
+                model: 
+                    TestEmbeddingModelV4 { _ in
+                        EmbeddingModelV4Result(embeddings: [dummyEmbedding])
+                    },
                 value: testValue,
-                experimentalTelemetry: TelemetrySettings(tracer: tracer)
+                telemetry: TelemetryOptions(isEnabled: false, integrations: [OpenTelemetry(tracer: tracer, embedding: true, runtimeContext: true)])
             ) as DefaultEmbedResult<String>
 
         #expect(tracer.spanRecords.isEmpty)
@@ -225,58 +306,38 @@ struct EmbedTests {
 
         _ =
             try await embed(
-                model: .v3(
-                    TestEmbeddingModelV3<String> { _ in
-                        EmbeddingModelV3DoEmbedResult(
+                model: 
+                    TestEmbeddingModelV4 { _ in
+                        EmbeddingModelV4Result(
                             embeddings: [dummyEmbedding],
-                            usage: EmbeddingModelV3Usage(tokens: 10)
+                            usage: EmbeddingModelV4Usage(tokens: 10)
                         )
-                    }
-                ),
+                    },
                 value: testValue,
-                experimentalTelemetry: TelemetrySettings(
-                    isEnabled: true,
+                telemetry: TelemetryOptions(
                     functionId: "test-function-id",
-                    metadata: [
-                        "test1": .string("value1"),
-                        "test2": .bool(false),
-                    ],
-                    tracer: tracer
-                )
+                    includeRuntimeContext: ["tenant": true],
+                    integrations: [OpenTelemetry(tracer: tracer, embedding: true, runtimeContext: true)]
+                ),
+                runtimeContext: ["tenant": .string("acme"), "secret": .string("hidden")]
             ) as DefaultEmbedResult<String>
 
         let spans = tracer.spanRecords
-        #expect(spans.count == 2)
-
-        if spans.count >= 2 {
-            let outer = spans[0]
-            #expect(outer.name == "ai.embed")
-            #expect(outer.attributes["ai.model.id"] == .string("test-model"))
-            #expect(outer.attributes["ai.model.provider"] == .string("test-provider"))
-            #expect(
-                outer.attributes["ai.value"] == .string(embedTelemetryJSONString(from: testValue))
-            )
-            #expect(outer.attributes["ai.telemetry.functionId"] == .string("test-function-id"))
-            #expect(outer.attributes["ai.telemetry.metadata.test1"] == .string("value1"))
-            #expect(outer.attributes["ai.telemetry.metadata.test2"] == .bool(false))
-            #expect(outer.attributes["ai.usage.tokens"] == .int(10))
-
-            let inner = spans[1]
-            #expect(inner.name == "ai.embed.doEmbed")
-            #expect(
-                inner.attributes["ai.values"]
-                    == .stringArray(
-                        embedTelemetryJSONStringArray(from: [testValue as Any])
-                    )
-            )
-            #expect(
-                inner.attributes["ai.embeddings"]
-                    == .stringArray(
-                        embedTelemetryJSONStringArray(from: [dummyEmbedding as Any])
-                    )
-            )
-            #expect(inner.attributes["ai.usage.tokens"] == .int(10))
-        }
+        #expect(spans.map(\.name) == ["embeddings test-model", "embeddings test-model"])
+        let outer = try #require(spans.first)
+        let inner = try #require(spans.last)
+        #expect(inner.parentId == outer.spanId)
+        #expect(spans.allSatisfy { $0.ended && $0.kind == .client })
+        #expect(outer.attributes["gen_ai.request.model"] == .string("test-model"))
+        #expect(outer.attributes["gen_ai.provider.name"] == .string("test-provider"))
+        #expect(outer.attributes["gen_ai.operation.name"] == .string("embeddings"))
+        #expect(outer.attributes["ai.value"] == .string("\"sunny day at the beach\""))
+        #expect(outer.attributes["ai.embedding"] == .string("[0.1,0.2,0.3]"))
+        #expect(outer.attributes["ai.settings.context.tenant"] == .string("acme"))
+        #expect(outer.attributes["ai.settings.context.secret"] == nil)
+        #expect(inner.attributes["ai.values"] == .stringArray(["\"sunny day at the beach\""]))
+        #expect(inner.attributes["ai.embeddings"] == .stringArray(["[0.1,0.2,0.3]"]))
+        #expect(inner.attributes["gen_ai.usage.input_tokens"] == .int(10))
     }
 
     @Test("telemetry respects recordInputs and recordOutputs flags")
@@ -285,20 +346,18 @@ struct EmbedTests {
 
         _ =
             try await embed(
-                model: .v3(
-                    TestEmbeddingModelV3<String> { _ in
-                        EmbeddingModelV3DoEmbedResult(
+                model: 
+                    TestEmbeddingModelV4 { _ in
+                        EmbeddingModelV4Result(
                             embeddings: [dummyEmbedding],
-                            usage: EmbeddingModelV3Usage(tokens: 10)
+                            usage: EmbeddingModelV4Usage(tokens: 10)
                         )
-                    }
-                ),
+                    },
                 value: testValue,
-                experimentalTelemetry: TelemetrySettings(
-                    isEnabled: true,
+                telemetry: TelemetryOptions(
                     recordInputs: false,
                     recordOutputs: false,
-                    tracer: tracer
+                    integrations: [OpenTelemetry(tracer: tracer, embedding: true, runtimeContext: true)]
                 )
             ) as DefaultEmbedResult<String>
 
@@ -343,12 +402,12 @@ private actor V4EmbeddingOptionsCapture {
     }
 }
 
-extension TestEmbeddingModelV3 where Value == String {
+extension TestEmbeddingModelV4 {
     fileprivate convenience init(
         supportsParallelCalls: Bool = true,
         maxEmbeddingsPerCall: Int? = nil,
-        doEmbed: @escaping @Sendable (EmbeddingModelV3DoEmbedOptions<String>) async throws ->
-            EmbeddingModelV3DoEmbedResult
+        doEmbed: @escaping @Sendable (EmbeddingModelV4CallOptions) async throws ->
+            EmbeddingModelV4Result
     ) {
         self.init(
             provider: "test-provider",

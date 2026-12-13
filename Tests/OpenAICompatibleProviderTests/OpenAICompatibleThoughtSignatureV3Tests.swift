@@ -17,13 +17,13 @@ struct OpenAICompatibleThoughtSignatureV3Tests {
             }
         }
 
-        var expectedMetadata: SharedV3ProviderMetadata? {
+        var expectedMetadata: SharedV4ProviderMetadata? {
             guard let value, !value.isEmpty else { return nil }
             return ["google": ["thoughtSignature": .string(value)]]
         }
     }
 
-    private let prompt: LanguageModelV3Prompt = [
+    private let prompt: LanguageModelV4Prompt = [
         .user(content: [.text(.init(text: "Look up a source."))], providerOptions: nil)
     ]
 
@@ -62,7 +62,7 @@ struct OpenAICompatibleThoughtSignatureV3Tests {
         response: JSONValue? = nil,
         events: [JSONValue] = [],
         providerName: String = "hanlin-openai-compatible"
-    ) throws -> any LanguageModelV3 {
+    ) throws -> any LanguageModelV4 {
         let url = URL(string: "https://api.example.com/chat/completions")!
         let responseData = try response.map { try JSONEncoder().encode($0) }
         let chunks = try events.map {
@@ -86,22 +86,22 @@ struct OpenAICompatibleThoughtSignatureV3Tests {
                     headerFields: ["Content-Type": "text/event-stream"])!
             )
         }
-        return try createOpenAICompatibleProvider(settings: .init(
-            baseURL: "https://api.example.com", name: providerName, fetch: fetch
+        return try createOpenAICompatible(settings: .init(
+            baseURL: "https://api.example.com", name: providerName, fetch: fetch, preserveGoogleThoughtSignatures: true
         )).languageModel(modelId: "test-model")
     }
 
-    private func outgoingCalls(_ calls: [LanguageModelV3ToolCall]) throws -> [JSONValue] {
+    private func outgoingCalls(_ calls: [LanguageModelV4ToolCall]) throws -> [JSONValue] {
         let parts = try calls.map { call in
-            LanguageModelV3MessagePart.toolCall(LanguageModelV3ToolCallPart(
+            LanguageModelV4MessagePart.toolCall(LanguageModelV4ToolCallPart(
                 toolCallId: call.toolCallId, toolName: call.toolName,
                 input: try JSONDecoder().decode(JSONValue.self, from: Data(call.input.utf8)),
                 providerOptions: call.providerMetadata
             ))
         }
         let messages = try convertToOpenAICompatibleChatMessages(prompt: [
-            LanguageModelV3Message.assistant(content: parts, providerOptions: nil)
-        ])
+            LanguageModelV4Message.assistant(content: parts, providerOptions: nil)
+        ], preserveGoogleThoughtSignatures: true)
         guard case .object(let message) = try #require(messages.first),
               case .array(let toolCalls)? = message["tool_calls"] else {
             Issue.record("The original V3 converter did not return tool calls.")
@@ -138,7 +138,7 @@ struct OpenAICompatibleThoughtSignatureV3Tests {
             "finish_reason": .string("stop")
         ])])])
         let result = try await model(response: response).doGenerate(options: .init(prompt: prompt))
-        let calls = result.content.compactMap { part -> LanguageModelV3ToolCall? in
+        let calls = result.content.compactMap { part -> LanguageModelV4ToolCall? in
             guard case .toolCall(let call) = part else { return nil }
             return call
         }
@@ -158,7 +158,7 @@ struct OpenAICompatibleThoughtSignatureV3Tests {
             providerName: "arbitrary-compatible-provider"
         ).doStream(options: .init(prompt: prompt))
         let parts = try await convertReadableStreamToArray(result.stream)
-        let calls = parts.compactMap { part -> LanguageModelV3ToolCall? in
+        let calls = parts.compactMap { part -> LanguageModelV4ToolCall? in
             guard case .toolCall(let call) = part else { return nil }
             return call
         }
@@ -184,7 +184,7 @@ struct OpenAICompatibleThoughtSignatureV3Tests {
             event([call(index: 0, id: nil, name: nil, arguments: nil, signature: first)], finish: "stop")
         ]).doStream(options: .init(prompt: prompt))
         let parts = try await convertReadableStreamToArray(result.stream)
-        let calls = parts.compactMap { part -> LanguageModelV3ToolCall? in
+        let calls = parts.compactMap { part -> LanguageModelV4ToolCall? in
             guard case .toolCall(let call) = part else { return nil }
             return call
         }
@@ -222,13 +222,13 @@ struct OpenAICompatibleThoughtSignatureV3Tests {
     ])
     func nonstringMetadataIsNotASignature(value: JSONValue) throws {
         let messages = try convertToOpenAICompatibleChatMessages(prompt: [
-            LanguageModelV3Message.assistant(content: [
+            LanguageModelV4Message.assistant(content: [
                 .toolCall(.init(
                     toolCallId: "call-1", toolName: "lookup", input: .object([:]),
                     providerOptions: ["google": ["thoughtSignature": value]]
                 ))
             ], providerOptions: nil)
-        ])
+        ], preserveGoogleThoughtSignatures: true)
         guard case .object(let message) = try #require(messages.first),
               case .array(let calls)? = message["tool_calls"] else {
             Issue.record("Missing original tool-call payload.")

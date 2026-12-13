@@ -65,35 +65,35 @@ private let anthropicTextEditorInputSchema = FlexibleSchema(
     )
 )
 
-private let anthropicTextEditor20241022Factory = createProviderToolFactory(
+private let anthropicTextEditor20241022Factory = createProviderDefinedToolFactory(
     id: "anthropic.text_editor_20241022",
     name: "str_replace_editor",
     inputSchema: anthropicTextEditorInputSchemaWithUndo
 )
 
-private let anthropicTextEditor20250124Factory = createProviderToolFactory(
+private let anthropicTextEditor20250124Factory = createProviderDefinedToolFactory(
     id: "anthropic.text_editor_20250124",
     name: "str_replace_editor",
     inputSchema: anthropicTextEditorInputSchemaWithUndo
 )
 
-private let anthropicTextEditor20250429Factory = createProviderToolFactory(
+private let anthropicTextEditor20250429Factory = createProviderDefinedToolFactory(
     id: "anthropic.text_editor_20250429",
     name: "str_replace_based_edit_tool",
     inputSchema: anthropicTextEditorInputSchema
 )
 
 @discardableResult
-public func anthropicTextEditor20241022() -> Tool {
-    anthropicTextEditor20241022Factory(.init(args: [:]))
+public func anthropicTextEditor20241022(_ options: ProviderDefinedToolFactoryOptions = .init()) -> Tool {
+    anthropicTextEditor20241022Factory(options)
 }
 
 @discardableResult
-public func anthropicTextEditor20250124() -> Tool {
-    anthropicTextEditor20250124Factory(.init(args: [:]))
+public func anthropicTextEditor20250124(_ options: ProviderDefinedToolFactoryOptions = .init()) -> Tool {
+    anthropicTextEditor20250124Factory(options)
 }
 
 @discardableResult
-public func anthropicTextEditor20250429() -> Tool {
-    anthropicTextEditor20250429Factory(.init(args: [:]))
+public func anthropicTextEditor20250429(_ options: ProviderDefinedToolFactoryOptions = .init()) -> Tool {
+    anthropicTextEditor20250429Factory(options)
 }

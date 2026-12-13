@@ -2,14 +2,12 @@ import Foundation
 import AISDKProvider
 import AISDKProviderUtils
 
-/**
- Rerank documents using a reranking model.
+/// Callback for rerank operation lifecycle events.
+public typealias RerankCallback<Event: Sendable> = @Sendable (Event) async throws -> Void
 
- Port of `@ai-sdk/ai/src/rerank/rerank.ts`.
- */
 @available(macOS 13.0, iOS 16.0, watchOS 9.0, tvOS 16.0, *)
 public func rerank(
-    model: any RerankingModelV3,
+    model: any RerankingModelConvertible,
     documents: [String],
     query: String,
     topN: Int? = nil,
@@ -17,57 +15,10 @@ public func rerank(
     abortSignal: (@Sendable () -> Bool)? = nil,
     headers: [String: String]? = nil,
     providerOptions: ProviderOptions? = nil,
-    experimentalTelemetry telemetry: TelemetrySettings? = nil
-) async throws -> DefaultRerankResult<String> {
-    try await rerank(
-        model: .v3(model),
-        documents: documents,
-        query: query,
-        topN: topN,
-        maxRetries: maxRetries,
-        abortSignal: abortSignal,
-        headers: headers,
-        providerOptions: providerOptions,
-        experimentalTelemetry: telemetry
-    )
-}
-
-@available(macOS 13.0, iOS 16.0, watchOS 9.0, tvOS 16.0, *)
-public func rerank(
-    model: any RerankingModelV4,
-    documents: [String],
-    query: String,
-    topN: Int? = nil,
-    maxRetries: Int? = nil,
-    abortSignal: (@Sendable () -> Bool)? = nil,
-    headers: [String: String]? = nil,
-    providerOptions: ProviderOptions? = nil,
-    experimentalTelemetry telemetry: TelemetrySettings? = nil
-) async throws -> DefaultRerankResult<String> {
-    try await rerank(
-        model: .v4(model),
-        documents: documents,
-        query: query,
-        topN: topN,
-        maxRetries: maxRetries,
-        abortSignal: abortSignal,
-        headers: headers,
-        providerOptions: providerOptions,
-        experimentalTelemetry: telemetry
-    )
-}
-
-@available(macOS 13.0, iOS 16.0, watchOS 9.0, tvOS 16.0, *)
-public func rerank(
-    model: RerankingModel,
-    documents: [String],
-    query: String,
-    topN: Int? = nil,
-    maxRetries: Int? = nil,
-    abortSignal: (@Sendable () -> Bool)? = nil,
-    headers: [String: String]? = nil,
-    providerOptions: ProviderOptions? = nil,
-    experimentalTelemetry telemetry: TelemetrySettings? = nil
+    telemetry: TelemetryOptions? = nil,
+    runtimeContext: Context = [:],
+    onStart: RerankCallback<RerankStartEvent<String>>? = nil,
+    onEnd: RerankCallback<RerankEndEvent<String>>? = nil
 ) async throws -> DefaultRerankResult<String> {
     try await _rerank(
         model: model,
@@ -80,15 +31,16 @@ public func rerank(
         headers: headers,
         providerOptions: providerOptions,
         telemetry: telemetry,
-        stringifyDocumentForTelemetry: { doc in
-            try jsonStringify(doc)
-        }
+        runtimeContext: runtimeContext,
+        onStart: onStart,
+        onEnd: onEnd,
+        telemetryDocument: { .string($0) }
     )
 }
 
 @available(macOS 13.0, iOS 16.0, watchOS 9.0, tvOS 16.0, *)
 public func rerank(
-    model: any RerankingModelV3,
+    model: any RerankingModelConvertible,
     documents: [JSONObject],
     query: String,
     topN: Int? = nil,
@@ -96,57 +48,10 @@ public func rerank(
     abortSignal: (@Sendable () -> Bool)? = nil,
     headers: [String: String]? = nil,
     providerOptions: ProviderOptions? = nil,
-    experimentalTelemetry telemetry: TelemetrySettings? = nil
-) async throws -> DefaultRerankResult<JSONObject> {
-    try await rerank(
-        model: .v3(model),
-        documents: documents,
-        query: query,
-        topN: topN,
-        maxRetries: maxRetries,
-        abortSignal: abortSignal,
-        headers: headers,
-        providerOptions: providerOptions,
-        experimentalTelemetry: telemetry
-    )
-}
-
-@available(macOS 13.0, iOS 16.0, watchOS 9.0, tvOS 16.0, *)
-public func rerank(
-    model: any RerankingModelV4,
-    documents: [JSONObject],
-    query: String,
-    topN: Int? = nil,
-    maxRetries: Int? = nil,
-    abortSignal: (@Sendable () -> Bool)? = nil,
-    headers: [String: String]? = nil,
-    providerOptions: ProviderOptions? = nil,
-    experimentalTelemetry telemetry: TelemetrySettings? = nil
-) async throws -> DefaultRerankResult<JSONObject> {
-    try await rerank(
-        model: .v4(model),
-        documents: documents,
-        query: query,
-        topN: topN,
-        maxRetries: maxRetries,
-        abortSignal: abortSignal,
-        headers: headers,
-        providerOptions: providerOptions,
-        experimentalTelemetry: telemetry
-    )
-}
-
-@available(macOS 13.0, iOS 16.0, watchOS 9.0, tvOS 16.0, *)
-public func rerank(
-    model: RerankingModel,
-    documents: [JSONObject],
-    query: String,
-    topN: Int? = nil,
-    maxRetries: Int? = nil,
-    abortSignal: (@Sendable () -> Bool)? = nil,
-    headers: [String: String]? = nil,
-    providerOptions: ProviderOptions? = nil,
-    experimentalTelemetry telemetry: TelemetrySettings? = nil
+    telemetry: TelemetryOptions? = nil,
+    runtimeContext: Context = [:],
+    onStart: RerankCallback<RerankStartEvent<JSONObject>>? = nil,
+    onEnd: RerankCallback<RerankEndEvent<JSONObject>>? = nil
 ) async throws -> DefaultRerankResult<JSONObject> {
     try await _rerank(
         model: model,
@@ -159,9 +64,10 @@ public func rerank(
         headers: headers,
         providerOptions: providerOptions,
         telemetry: telemetry,
-        stringifyDocumentForTelemetry: { doc in
-            try jsonStringify(doc)
-        }
+        runtimeContext: runtimeContext,
+        onStart: onStart,
+        onEnd: onEnd,
+        telemetryDocument: { .object($0) }
     )
 }
 
@@ -169,7 +75,7 @@ public func rerank(
 
 @available(macOS 13.0, iOS 16.0, watchOS 9.0, tvOS 16.0, *)
 private func _rerank<Value: Sendable>(
-    model: RerankingModel,
+    model: any RerankingModelConvertible,
     documents: [Value],
     documentsToSend: RerankingModelV4CallOptions.Documents,
     query: String,
@@ -178,20 +84,49 @@ private func _rerank<Value: Sendable>(
     abortSignal: (@Sendable () -> Bool)?,
     headers: [String: String]?,
     providerOptions: ProviderOptions?,
-    telemetry: TelemetrySettings?,
-    stringifyDocumentForTelemetry: @escaping @Sendable (Value) throws -> String
+    telemetry: TelemetryOptions?,
+    runtimeContext: Context,
+    onStart: RerankCallback<RerankStartEvent<Value>>?,
+    onEnd: RerankCallback<RerankEndEvent<Value>>?,
+    telemetryDocument: @escaping @Sendable (Value) -> JSONValue
 ) async throws -> DefaultRerankResult<Value> {
-    let resolvedModel = try resolveRerankingModelV4(model)
+    let resolvedModel = try resolveRerankingModel(model)
+    let callId = try createIDGenerator(prefix: "call", size: 24)()
+    let dispatcher = TelemetryDispatcher(telemetry: telemetry)
+
+    func notifyStart(_ event: RerankStartEvent<Value>) async {
+        await notify(
+            invoke(onStart, with: event),
+            { await dispatcher.onStart(.rerank(event.mapDocuments(telemetryDocument))) }
+        )
+    }
+
+    func notifyEnd(_ event: RerankEndEvent<Value>) async {
+        await notify(
+            invoke(onEnd, with: event),
+            { await dispatcher.onEnd(.rerank(event.mapDocuments(telemetryDocument))) }
+        )
+    }
 
     if documents.isEmpty {
+        await notifyStart(RerankStartEvent(
+            runtimeContext: runtimeContext, callId: callId, operationId: "ai.rerank",
+            provider: resolvedModel.provider, modelId: resolvedModel.modelId,
+            documents: documents, query: query, topN: topN,
+            maxRetries: maxRetries ?? 2, headers: headers, providerOptions: providerOptions
+        ))
+        let response = RerankResponse(timestamp: Date(), modelId: resolvedModel.modelId)
+        await notifyEnd(RerankEndEvent(
+            runtimeContext: runtimeContext, callId: callId, operationId: "ai.rerank",
+            provider: resolvedModel.provider, modelId: resolvedModel.modelId,
+            documents: documents, query: query, ranking: [], warnings: [],
+            providerMetadata: nil, response: response
+        ))
         return DefaultRerankResult(
             originalDocuments: [],
             ranking: [],
             providerMetadata: nil,
-            response: RerankResponse(
-                timestamp: Date(),
-                modelId: resolvedModel.modelId
-            )
+            response: response
         )
     }
 
@@ -200,95 +135,55 @@ private func _rerank<Value: Sendable>(
         abortSignal: abortSignal
     )
 
-    let headersWithUserAgent = withUserAgentSuffix(
-        headers ?? [:],
-        "ai/\(VERSION)"
-    )
+    await notifyStart(RerankStartEvent(
+        runtimeContext: runtimeContext, callId: callId, operationId: "ai.rerank",
+        provider: resolvedModel.provider, modelId: resolvedModel.modelId,
+        documents: documents, query: query, topN: topN,
+        maxRetries: preparedRetries.maxRetries, headers: headers, providerOptions: providerOptions
+    ))
 
-    var telemetrySettings = CallSettings()
-    telemetrySettings.maxRetries = preparedRetries.maxRetries
+    let documentsType = rerankDocumentsTypeString(documentsToSend)
 
-    let baseTelemetryAttributes = getBaseTelemetryAttributes(
-        model: TelemetryModelInfo(modelId: resolvedModel.modelId, provider: resolvedModel.provider),
-        settings: telemetrySettings,
-        telemetry: telemetry,
-        headers: headersWithUserAgent
-    )
-
-    let tracer = getTracer(
-        isEnabled: telemetry?.isEnabled ?? false,
-        tracer: telemetry?.tracer
-    )
-
-    let outerAttributes = try await selectTelemetryAttributes(
-        telemetry: telemetry,
-        attributes: makeRerankTelemetryAttributes(
-            operationId: "ai.rerank",
-            telemetry: telemetry,
-            baseAttributes: baseTelemetryAttributes,
-            additional: [
-                "ai.documents": .input {
-                    .stringArray(try documents.map(stringifyDocumentForTelemetry))
-                }
-            ]
-        )
-    )
-
-    return try await recordSpan(
-        name: "ai.rerank",
-        tracer: tracer,
-        attributes: outerAttributes
-    ) { span in
+    do {
         let (ranking, providerMetadata, responseInfo, warnings) = try await preparedRetries.retry.call {
-            try await recordSpan(
-                name: "ai.rerank.doRerank",
-                tracer: tracer,
-                attributes: try await selectTelemetryAttributes(
-                    telemetry: telemetry,
-                    attributes: makeRerankTelemetryAttributes(
-                        operationId: "ai.rerank.doRerank",
-                        telemetry: telemetry,
-                        baseAttributes: baseTelemetryAttributes,
-                        additional: [
-                            "ai.documents": .input {
-                                .stringArray(try documents.map(stringifyDocumentForTelemetry))
-                            }
-                        ]
-                    )
-                )
-            ) { doRerankSpan in
-                let modelResponse = try await resolvedModel.doRerank(
-                    options: RerankingModelV4CallOptions(
-                        documents: documentsToSend,
-                        query: query,
-                        topN: topN,
-                        abortSignal: abortSignal,
-                        providerOptions: providerOptions,
-                        headers: headersWithUserAgent
-                    )
-                )
+            await dispatcher.onRerankStart(RerankingModelCallStartEvent(
+                callId: callId, operationId: "ai.rerank.doRerank",
+                provider: resolvedModel.provider, modelId: resolvedModel.modelId,
+                documents: documents.map(telemetryDocument), documentsType: documentsType,
+                query: query, topN: topN
+            ))
 
-                let innerAttributes = try await selectTelemetryAttributes(
-                    telemetry: telemetry,
-                    attributes: [
-                        "ai.ranking.type": .value(.string(rerankDocumentsTypeString(documentsToSend))),
-                        "ai.ranking": .output {
-                            .stringArray(try modelResponse.ranking.map { try jsonStringify($0) })
-                        }
-                    ]
+            let modelResponse = try await resolvedModel.doRerank(
+                options: RerankingModelV4CallOptions(
+                    documents: documentsToSend,
+                    query: query,
+                    topN: topN,
+                    abortSignal: abortSignal,
+                    providerOptions: providerOptions,
+                    headers: headers
                 )
+            )
 
-                doRerankSpan.setAttributes(innerAttributes)
+            await dispatcher.onRerankEnd(RerankingModelCallEndEvent(
+                callId: callId, operationId: "ai.rerank.doRerank",
+                provider: resolvedModel.provider, modelId: resolvedModel.modelId,
+                documentsType: documentsType, ranking: modelResponse.ranking
+            ))
 
-                return (
-                    modelResponse.ranking,
-                    modelResponse.providerMetadata,
-                    modelResponse.response,
-                    modelResponse.warnings
-                )
-            }
+            return (
+                modelResponse.ranking,
+                modelResponse.providerMetadata,
+                modelResponse.response,
+                modelResponse.warnings
+            )
         }
 
+        for entry in ranking where !documents.indices.contains(entry.index) {
+            throw InvalidResponseDataError(
+                data: ranking,
+                message: "Invalid ranking index \(entry.index). Expected an integer between 0 and \(documents.count - 1)."
+            )
+        }
         logWarnings(warnings.map { .rerankingModel($0) })
 
         let resolvedResponse = RerankResponse(
@@ -307,47 +202,22 @@ private func _rerank<Value: Sendable>(
             )
         }
 
-        let outerResultAttributes = try await selectTelemetryAttributes(
-            telemetry: telemetry,
-            attributes: [
-                "ai.ranking": .output {
-                    .stringArray(try ranking.map { try jsonStringify($0) })
-                }
-            ]
-        )
-
-        span.setAttributes(outerResultAttributes)
-
+        await notifyEnd(RerankEndEvent(
+            runtimeContext: runtimeContext, callId: callId, operationId: "ai.rerank",
+            provider: resolvedModel.provider, modelId: resolvedModel.modelId,
+            documents: documents, query: query, ranking: resolvedRanking,
+            warnings: warnings, providerMetadata: providerMetadata, response: resolvedResponse
+        ))
         return DefaultRerankResult(
             originalDocuments: documents,
             ranking: resolvedRanking,
             providerMetadata: providerMetadata,
             response: resolvedResponse
         )
+    } catch {
+        await dispatcher.onError(callId: callId, error: error)
+        throw error
     }
-}
-
-private func makeRerankTelemetryAttributes(
-    operationId: String,
-    telemetry: TelemetrySettings?,
-    baseAttributes: Attributes,
-    additional: [String: ResolvableAttributeValue?] = [:]
-) -> [String: ResolvableAttributeValue?] {
-    var attributes: [String: ResolvableAttributeValue?] = [:]
-
-    for (key, value) in assembleOperationName(operationId: operationId, telemetry: telemetry) {
-        attributes[key] = .value(value)
-    }
-
-    for (key, value) in baseAttributes {
-        attributes[key] = .value(value)
-    }
-
-    for (key, value) in additional {
-        attributes[key] = value
-    }
-
-    return attributes
 }
 
 private func rerankDocumentsTypeString(_ documents: RerankingModelV4CallOptions.Documents) -> String {
@@ -357,17 +227,4 @@ private func rerankDocumentsTypeString(_ documents: RerankingModelV4CallOptions.
     case .object:
         return "object"
     }
-}
-
-private func jsonStringify<T: Encodable>(_ value: T) throws -> String {
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-    let data = try encoder.encode(value)
-    guard let string = String(data: data, encoding: .utf8) else {
-        throw EncodingError.invalidValue(
-            value,
-            EncodingError.Context(codingPath: [], debugDescription: "Failed to encode JSON string")
-        )
-    }
-    return string
 }

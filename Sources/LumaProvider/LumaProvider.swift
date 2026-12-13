@@ -28,103 +28,47 @@ public struct LumaProviderSettings: Sendable {
     }
 }
 
-public final class LumaProvider: ProviderV3 {
+public final class LumaProvider: ProviderV4 {
     private let imageFactory: @Sendable (LumaImageModelId) -> LumaImageModel
 
     init(imageFactory: @escaping @Sendable (LumaImageModelId) -> LumaImageModel) {
         self.imageFactory = imageFactory
     }
 
-    public func languageModel(modelId: String) throws -> any LanguageModelV3 {
+    public func languageModel(modelId: String) throws -> any LanguageModelV4 {
         throw NoSuchModelError(modelId: modelId, modelType: .languageModel)
     }
 
-    public func textEmbeddingModel(modelId: String) throws -> any EmbeddingModelV3<String> {
-        throw NoSuchModelError(modelId: modelId, modelType: .textEmbeddingModel)
+    public func embeddingModel(modelId: String) throws -> any EmbeddingModelV4 {
+        throw NoSuchModelError(modelId: modelId, modelType: .embeddingModel)
     }
 
-    public func imageModel(modelId: String) throws -> any ImageModelV3 {
+    public func imageModel(modelId: String) throws -> any ImageModelV4 {
         image(modelId: LumaImageModelId(rawValue: modelId))
     }
 
     public func image(modelId: LumaImageModelId) -> LumaImageModel {
         imageFactory(modelId)
     }
+
+    public func imageModel(_ modelId: LumaImageModelId) -> LumaImageModel {
+        imageFactory(modelId)
+    }
 }
 
 private let defaultLumaBaseURL = "https://api.lumalabs.ai"
 
-private func defaultLumaFetchFunction() -> FetchFunction {
-    { request in
-        let session = URLSession.shared
-
-        if #available(macOS 12.0, iOS 15.0, tvOS 15.0, watchOS 8.0, *) {
-            let (bytes, response) = try await session.bytes(for: request)
-            let stream = AsyncThrowingStream<Data, Error> { continuation in
-                Task {
-                    var buffer = Data()
-                    buffer.reserveCapacity(16_384)
-
-                    do {
-                        for try await byte in bytes {
-                            buffer.append(byte)
-
-                            if buffer.count >= 16_384 {
-                                continuation.yield(buffer)
-                                buffer.removeAll(keepingCapacity: true)
-                            }
-                        }
-
-                        if !buffer.isEmpty {
-                            continuation.yield(buffer)
-                        }
-
-                        continuation.finish()
-                    } catch {
-                        continuation.finish(throwing: error)
-                    }
-                }
-            }
-
-            return FetchResponse(body: .stream(stream), urlResponse: response)
-        } else {
-            let (data, response) = try await session.data(for: request)
-            return FetchResponse(body: .data(data), urlResponse: response)
-        }
-    }
-}
-
-private func createLumaAuthFetch(apiKey: String?, customFetch: FetchFunction?) -> FetchFunction {
-    let baseFetch = customFetch ?? defaultLumaFetchFunction()
-
-    return { request in
-        var modified = request
-        var headers = modified.allHTTPHeaderFields ?? [:]
-
-        let hasAuthorization = headers.keys.contains { $0.lowercased() == "authorization" }
-        if !hasAuthorization {
-            let resolved = try loadAPIKey(
-                apiKey: apiKey,
-                environmentVariableName: "LUMA_API_KEY",
-                description: "Luma"
-            )
-            headers["Authorization"] = "Bearer \(resolved)"
-            modified.allHTTPHeaderFields = headers
-        }
-
-        return try await baseFetch(modified)
-    }
-}
-
-public func createLumaProvider(settings: LumaProviderSettings = .init()) -> LumaProvider {
+public func createLuma(settings: LumaProviderSettings = .init()) -> LumaProvider {
     let normalizedBaseURL = withoutTrailingSlash(settings.baseURL ?? defaultLumaBaseURL) ?? defaultLumaBaseURL
-    let fetch = createLumaAuthFetch(
-        apiKey: settings.apiKey,
-        customFetch: settings.fetch
-    )
+    let fetch = settings.fetch
 
-    let headersClosure: @Sendable () -> [String: String?] = {
-        var baseHeaders: [String: String?] = [:]
+    let headersClosure: @Sendable () throws -> [String: String?] = {
+        let apiKey = try loadAPIKey(
+            apiKey: settings.apiKey,
+            environmentVariableName: "LUMA_API_KEY",
+            description: "Luma"
+        )
+        var baseHeaders: [String: String?] = ["Authorization": "Bearer \(apiKey)"]
 
         if let headers = settings.headers {
             for (key, value) in headers {
@@ -132,7 +76,7 @@ public func createLumaProvider(settings: LumaProviderSettings = .init()) -> Luma
             }
         }
 
-        let withUA = withUserAgentSuffix(baseHeaders, "ai-sdk/luma/\(LUMA_VERSION)")
+        let withUA = withUserAgentSuffix(baseHeaders, "ai-sdk-luma/\(VERSION)")
         return withUA.mapValues { Optional($0) }
     }
 
@@ -151,9 +95,4 @@ public func createLumaProvider(settings: LumaProviderSettings = .init()) -> Luma
     return LumaProvider(imageFactory: imageFactory)
 }
 
-/// Alias matching upstream naming (`createLuma`).
-public func createLuma(settings: LumaProviderSettings = .init()) -> LumaProvider {
-    createLumaProvider(settings: settings)
-}
-
-public let luma = createLumaProvider()
+public let luma = createLuma()

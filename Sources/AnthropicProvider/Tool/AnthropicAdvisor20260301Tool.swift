@@ -24,16 +24,34 @@ public struct AnthropicAdvisor20260301Options: Codable, Sendable, Equatable {
 
     public var model: String
     public var maxUses: Int?
+    public var maxTokens: Int?
     public var caching: Caching?
 
     public init(
         model: String,
         maxUses: Int? = nil,
+        maxTokens: Int? = nil,
         caching: Caching? = nil
     ) {
         self.model = model
         self.maxUses = maxUses
+        self.maxTokens = maxTokens
         self.caching = caching
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        model = try container.decode(String.self, forKey: .model)
+        maxUses = container.contains(.maxUses) ? try container.decode(Int.self, forKey: .maxUses) : nil
+        maxTokens = container.contains(.maxTokens) ? try container.decode(Int.self, forKey: .maxTokens) : nil
+        caching = container.contains(.caching) ? try container.decode(Caching.self, forKey: .caching) : nil
+        if let maxTokens, maxTokens < 1024 {
+            throw DecodingError.dataCorruptedError(forKey: .maxTokens, in: container, debugDescription: "maxTokens must be at least 1024")
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case model, maxUses, maxTokens, caching
     }
 }
 
@@ -44,7 +62,8 @@ public let anthropicAdvisor20260301ArgsSchema = FlexibleSchema(
             "type": .string("object"),
             "properties": .object([
                 "model": .object(["type": .string("string")]),
-                "maxUses": .object(["type": .string("number")]),
+                "maxUses": .object(["type": .string("integer")]),
+                "maxTokens": .object(["type": .string("integer"), "minimum": .number(1024)]),
                 "caching": .object([
                     "type": .string("object"),
                     "properties": .object([
@@ -74,6 +93,7 @@ public let anthropicAdvisor20260301OutputSchema = FlexibleSchema(
                     "properties": .object([
                         "type": .object(["const": .string("advisor_result")]),
                         "text": .object(["type": .string("string")]),
+                        "stopReason": .object(["type": .string("string")]),
                     ]),
                     "required": .array([.string("type"), .string("text")]),
                     "additionalProperties": .bool(false),
@@ -83,6 +103,7 @@ public let anthropicAdvisor20260301OutputSchema = FlexibleSchema(
                     "properties": .object([
                         "type": .object(["const": .string("advisor_redacted_result")]),
                         "encryptedContent": .object(["type": .string("string")]),
+                        "stopReason": .object(["type": .string("string")]),
                     ]),
                     "required": .array([.string("type"), .string("encryptedContent")]),
                     "additionalProperties": .bool(false),
@@ -111,7 +132,7 @@ private let anthropicAdvisor20260301InputSchema = FlexibleSchema(
     )
 )
 
-private let anthropicAdvisor20260301Factory = createProviderToolFactoryWithOutputSchema(
+private let anthropicAdvisor20260301Factory = createProviderExecutedToolFactory(
     id: "anthropic.advisor_20260301",
     name: "advisor",
     inputSchema: anthropicAdvisor20260301InputSchema,
@@ -120,12 +141,18 @@ private let anthropicAdvisor20260301Factory = createProviderToolFactoryWithOutpu
 )
 
 @discardableResult
-public func anthropicAdvisor20260301(_ options: AnthropicAdvisor20260301Options) -> Tool {
+public func anthropicAdvisor20260301(
+    _ options: AnthropicAdvisor20260301Options,
+    callbacks: ProviderExecutedToolFactoryOptions = .init()
+) -> Tool {
     var args: [String: JSONValue] = [
         "model": .string(options.model)
     ]
     if let maxUses = options.maxUses {
         args["maxUses"] = .number(Double(maxUses))
+    }
+    if let maxTokens = options.maxTokens {
+        args["maxTokens"] = .number(Double(maxTokens))
     }
     if let caching = options.caching {
         args["caching"] = .object([
@@ -133,7 +160,7 @@ public func anthropicAdvisor20260301(_ options: AnthropicAdvisor20260301Options)
             "ttl": .string(caching.ttl.rawValue),
         ])
     }
-    return anthropicAdvisor20260301Factory(
-        ProviderToolFactoryWithOutputSchemaOptions(args: args)
-    )
+    var callbacks = callbacks
+    callbacks.args.merge(args) { _, value in value }
+    return anthropicAdvisor20260301Factory(callbacks)
 }

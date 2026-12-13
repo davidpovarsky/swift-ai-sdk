@@ -6,7 +6,7 @@ import AISDKProviderUtils
 
 @Suite("GenerateText – deferred tool results")
 struct GenerateTextDeferredToolResultsTests {
-    private let usage = LanguageModelV3Usage(
+    private let usage = LanguageModelV4Usage(
         inputTokens: .init(total: 1),
         outputTokens: .init(total: 1)
     )
@@ -34,7 +34,7 @@ struct GenerateTextDeferredToolResultsTests {
             ])
         ))
 
-        let factory = createProviderToolFactoryWithOutputSchema(
+        let factory = createProviderExecutedToolFactory(
             id: "test.deferred_tool",
             name: "deferred_tool",
             inputSchema: inputSchema,
@@ -42,7 +42,7 @@ struct GenerateTextDeferredToolResultsTests {
             supportsDeferredResults: true
         )
 
-        return factory(ProviderToolFactoryWithOutputSchemaOptions(args: [:]))
+        return factory(ProviderExecutedToolFactoryOptions(args: [:]))
     }
 
     @Test("continues when provider tool result is deferred to a later step")
@@ -52,9 +52,9 @@ struct GenerateTextDeferredToolResultsTests {
             "deferred_tool": deferredTool(),
         ]
 
-        let step1 = LanguageModelV3GenerateResult(
+        let step1 = LanguageModelV4GenerateResult(
             content: [
-                .toolCall(LanguageModelV3ToolCall(
+                .toolCall(LanguageModelV4ToolCall(
                     toolCallId: "call-1",
                     toolName: "deferred_tool",
                     input: #"{ "value": "test" }"#,
@@ -65,39 +65,48 @@ struct GenerateTextDeferredToolResultsTests {
             usage: usage
         )
 
-        let step2 = LanguageModelV3GenerateResult(
+        let step2 = LanguageModelV4GenerateResult(
             content: [
-                .toolResult(LanguageModelV3ToolResult(
+                .toolResult(LanguageModelV4ToolResult(
                     toolCallId: "call-1",
                     toolName: "deferred_tool",
                     result: .string("ERROR"),
                     isError: true,
                     providerMetadata: meta
                 )),
-                .text(LanguageModelV3Text(text: "Final response")),
+                .text(LanguageModelV4Text(text: "Final response")),
             ],
             finishReason: .stop,
             usage: usage
         )
 
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .array([step1, step2])
         )
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             tools: tools,
             prompt: "test",
-            stopWhen: [stepCountIs(3)]
+            stopWhen: [isStepCount(3)]
         )
 
         #expect(result.steps.count == 2)
         #expect(model.doGenerateCalls.count == 2)
 
-        #expect(result.content.count == 2)
+        // Result content spans every step: the deferred call, then its later error and the text.
+        #expect(result.content.count == 3)
+        #expect(result.finalStep.content.count == 2)
 
-        if result.content.count >= 2 {
-            if case .toolError(let error, let metadata) = result.content[0] {
+        if case .toolCall(let call, _)? = result.content.first {
+            #expect(call.toolCallId == "call-1")
+        } else {
+            Issue.record("Expected the deferred tool call first.")
+        }
+
+        let finalContent = result.finalStep.content
+        if finalContent.count >= 2 {
+            if case .toolError(let error, let metadata) = finalContent[0] {
                 #expect(error.toolCallId == "call-1")
                 #expect(error.toolName == "deferred_tool")
                 #expect(error.input == .null)
@@ -109,7 +118,7 @@ struct GenerateTextDeferredToolResultsTests {
                 Issue.record("Expected tool-error content part.")
             }
 
-            if case .text(let text, _) = result.content[1] {
+            if case .text(let text, _, _) = finalContent[1] {
                 #expect(text == "Final response")
             } else {
                 Issue.record("Expected text content part.")

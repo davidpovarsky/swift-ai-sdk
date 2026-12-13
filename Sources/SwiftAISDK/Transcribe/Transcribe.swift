@@ -11,15 +11,18 @@ nonisolated(unsafe) var logWarningsForTranscribe: ([Warning]) -> Void = logWarni
  Port of `@ai-sdk/ai/src/transcribe/transcribe.ts`.
  */
 public func transcribe(
-    model: TranscriptionModel,
+    model: any TranscriptionModelConvertible,
     audio: TranscriptionAudioInput,
     providerOptions: ProviderOptions = [:],
     maxRetries: Int? = nil,
     abortSignal: (@Sendable () -> Bool)? = nil,
     headers: [String: String]? = nil,
-    experimentalDownload download: DownloadFileFunction? = nil
+    experimentalDownload download: DownloadFileFunction? = nil,
+    telemetry: TelemetryOptions? = nil
 ) async throws -> any TranscriptionResult {
-    let resolvedModel = try resolveTranscriptionModelV4(model)
+    guard let resolvedModel = try resolveTranscriptionModel(model) else {
+        throw ModelResolutionFailure(message: "Model could not be resolved")
+    }
 
     let preparedRetries = try prepareRetries(
         maxRetries: maxRetries,
@@ -31,40 +34,56 @@ public func transcribe(
         "ai/\(VERSION)"
     )
 
-    let audioData = try await resolveAudioData(
-        audio,
-        download: download ?? createDownload(),
-        abortSignal: abortSignal
-    )
+    let callId = try createIDGenerator(prefix: "call", size: 24)()
+    let dispatcher = TelemetryDispatcher(telemetry: telemetry)
 
-    let result = try await preparedRetries.retry.call {
-        try await resolvedModel.doGenerate(
-            options: TranscriptionModelV4CallOptions(
-                audio: .binary(audioData),
-                mediaType: detectMediaType(
-                    data: audioData,
-                    signatures: audioMediaTypeSignatures
-                ) ?? "audio/wav",
-                providerOptions: providerOptions,
-                abortSignal: abortSignal,
-                headers: headersWithUserAgent
-            )
+    func startEvent(byteLength: Int?, mediaType: String?) -> TranscriptionStartEvent {
+        TranscriptionStartEvent(
+            callId: callId, operationId: "ai.transcribe",
+            provider: resolvedModel.provider, modelId: resolvedModel.modelId,
+            audio: .init(byteLength: byteLength, mediaType: mediaType),
+            inputAudioFormat: nil, maxRetries: preparedRetries.maxRetries,
+            headers: headers, providerOptions: providerOptions
         )
+    }
+
+    let audioData: (data: Data, mediaType: String?)
+    do {
+        audioData = try await resolveAudioData(
+            audio,
+            download: download ?? createDownload(),
+            abortSignal: abortSignal
+        )
+    } catch {
+        await dispatcher.onStart(.transcribe(startEvent(byteLength: nil, mediaType: nil)))
+        await dispatcher.onError(callId: callId, error: error)
+        throw error
+    }
+
+    let mediaType = audioData.mediaType
+        ?? detectMediaType(data: audioData.data, topLevelType: "audio")
+        ?? "audio/wav"
+    await dispatcher.onStart(.transcribe(startEvent(byteLength: audioData.data.count, mediaType: mediaType)))
+
+    let result: TranscriptionModelV4Result
+    do {
+        result = try await preparedRetries.retry.call {
+            try await resolvedModel.doGenerate(
+                options: TranscriptionModelV4CallOptions(
+                    audio: .binary(audioData.data),
+                    mediaType: mediaType,
+                    providerOptions: providerOptions,
+                    abortSignal: abortSignal,
+                    headers: headersWithUserAgent
+                )
+            )
+        }
+    } catch {
+        await dispatcher.onError(callId: callId, error: error)
+        throw error
     }
 
     logWarningsForTranscribe(result.warnings.map { Warning.transcriptionModel($0) })
-
-    if result.text.isEmpty {
-        let responseMetadata = TranscriptionModelResponseMetadata(
-            timestamp: result.response.timestamp,
-            modelId: result.response.modelId,
-            headers: result.response.headers
-        )
-
-        throw NoTranscriptGeneratedError(
-            responses: [responseMetadata]
-        )
-    }
 
     let segments = result.segments.map { segment in
         TranscriptionSegment(
@@ -80,6 +99,16 @@ public func transcribe(
         headers: result.response.headers
     )
 
+    await dispatcher.onEnd(.transcribe(TranscriptionEndEvent(
+        callId: callId, operationId: "ai.transcribe",
+        provider: resolvedModel.provider, modelId: resolvedModel.modelId,
+        audio: .init(byteLength: audioData.data.count, mediaType: mediaType),
+        text: result.text, segments: segments, language: result.language,
+        durationInSeconds: result.durationInSeconds, usage: result.usage,
+        warnings: result.warnings, providerMetadata: result.providerMetadata,
+        response: responseMetadata
+    )))
+
     return DefaultTranscriptionResult(
         text: result.text,
         segments: segments,
@@ -88,66 +117,6 @@ public func transcribe(
         warnings: result.warnings,
         responses: [responseMetadata],
         providerMetadata: result.providerMetadata ?? [:]
-    )
-}
-
-public func transcribe(
-    model: any TranscriptionModelV4,
-    audio: TranscriptionAudioInput,
-    providerOptions: ProviderOptions = [:],
-    maxRetries: Int? = nil,
-    abortSignal: (@Sendable () -> Bool)? = nil,
-    headers: [String: String]? = nil,
-    experimentalDownload download: DownloadFileFunction? = nil
-) async throws -> any TranscriptionResult {
-    try await transcribe(
-        model: .v4(model),
-        audio: audio,
-        providerOptions: providerOptions,
-        maxRetries: maxRetries,
-        abortSignal: abortSignal,
-        headers: headers,
-        experimentalDownload: download
-    )
-}
-
-public func transcribe(
-    model: any TranscriptionModelV3,
-    audio: TranscriptionAudioInput,
-    providerOptions: ProviderOptions = [:],
-    maxRetries: Int? = nil,
-    abortSignal: (@Sendable () -> Bool)? = nil,
-    headers: [String: String]? = nil,
-    experimentalDownload download: DownloadFileFunction? = nil
-) async throws -> any TranscriptionResult {
-    try await transcribe(
-        model: .v3(model),
-        audio: audio,
-        providerOptions: providerOptions,
-        maxRetries: maxRetries,
-        abortSignal: abortSignal,
-        headers: headers,
-        experimentalDownload: download
-    )
-}
-
-public func transcribe(
-    model: any TranscriptionModelV2,
-    audio: TranscriptionAudioInput,
-    providerOptions: ProviderOptions = [:],
-    maxRetries: Int? = nil,
-    abortSignal: (@Sendable () -> Bool)? = nil,
-    headers: [String: String]? = nil,
-    experimentalDownload download: DownloadFileFunction? = nil
-) async throws -> any TranscriptionResult {
-    try await transcribe(
-        model: .v2(model),
-        audio: audio,
-        providerOptions: providerOptions,
-        maxRetries: maxRetries,
-        abortSignal: abortSignal,
-        headers: headers,
-        experimentalDownload: download
     )
 }
 
@@ -181,20 +150,21 @@ private func resolveAudioData(
     _ audio: TranscriptionAudioInput,
     download: DownloadFileFunction,
     abortSignal: (@Sendable () -> Bool)?
-) async throws -> Data {
+) async throws -> (data: Data, mediaType: String?) {
     switch audio {
     case .data(let data):
-        return data
+        return (data, nil)
 
     case .base64(let base64):
-        return try convertBase64ToData(base64)
+        return (try convertBase64ToData(base64), nil)
 
     case .url(let url):
-        return try await download(
+        let result = try await download(
             DownloadFileRequest(
                 url: url,
                 abortSignal: abortSignal
             )
-        ).data
+        )
+        return (result.data, result.mediaType)
     }
 }

@@ -47,53 +47,55 @@ struct RawToolInputPropagationTests {
         )]
     }
 
-    private func parse(_ json: String, tools: ToolSet, id: String = "c1", repair: ToolCallRepairFunction? = nil) async -> TypedToolCall {
-        await parseToolCall(
-            toolCall: LanguageModelV3ToolCall(toolCallId: id, toolName: "echo", input: json),
-            tools: tools, repairToolCall: repair, system: nil, messages: []
+    private func parse(_ json: String, tools: ToolSet, id: String = "c1", repair: ToolCallRepairFunction? = nil) async throws -> TypedToolCall {
+        try await parseToolCall(
+            toolCall: LanguageModelV4ToolCall(toolCallId: id, toolName: "echo", input: json),
+            tools: tools, repairToolCall: repair, instructions: nil, messages: []
         )
     }
 
-    private func execute(_ call: TypedToolCall, tools: ToolSet, abort: (@Sendable () -> Bool)? = nil) async -> ToolOutput? {
-        await executeToolCall(toolCall: call, tools: tools, tracer: MockTracer(), telemetry: nil,
-                              messages: [], abortSignal: abort, experimentalContext: nil)
+    private func execute(_ call: TypedToolCall, tools: ToolSet, abort: (@Sendable () -> Bool)? = nil) async throws -> ExecutedToolOutput? {
+        try await executeToolCall(toolCall: call, tools: tools, toolsContext: [:], callId: "test",
+                                  messages: [], abortSignal: abort, timeout: nil,
+                                  telemetry: TelemetryDispatcher(telemetry: nil),
+                                  onToolExecutionStart: nil, onToolExecutionEnd: nil)
     }
 
-    private func approvalMessages(_ call: TypedToolCall, approved: Bool = true) throws -> [ModelMessage] {
+    private func approvalMessages(_ call: TypedToolCall, approved: Bool = true) async throws -> [ModelMessage] {
         let content: [ContentPart] = [
             .toolCall(call, providerMetadata: nil),
             .toolApprovalRequest(ToolApprovalRequestOutput(approvalId: "a1", toolCall: call))
         ]
-        var messages = toResponseMessages(content: content, tools: nil)
+        var messages = try await toResponseMessages(content: content, tools: nil).map { $0.modelMessage }
         messages.append(.tool(ToolModelMessage(content: [
             .toolApprovalResponse(ToolApprovalResponse(approvalId: "a1", approved: approved))
         ])))
         return try JSONDecoder().decode([ModelMessage].self, from: JSONEncoder().encode(messages))
     }
 
-    private func finishModel() -> MockLanguageModelV3 {
-        MockLanguageModelV3(doGenerate: .singleValue(LanguageModelV3GenerateResult(
-            content: [.text(LanguageModelV3Text(text: "done"))],
+    private func finishModel() -> MockLanguageModelV4 {
+        MockLanguageModelV4(doGenerate: .singleValue(LanguageModelV4GenerateResult(
+            content: [.text(LanguageModelV4Text(text: "done"))],
             finishReason: .init(unified: .stop),
-            usage: LanguageModelV3Usage(inputTokens: .init(total: 1), outputTokens: .init(total: 1))
+            usage: LanguageModelV4Usage(inputTokens: .init(total: 1), outputTokens: .init(total: 1))
         )))
     }
 
-    private func acceptedCall(_ json: String, tools: ToolSet, id: String = "c1", repaired: Bool) async -> TypedToolCall {
+    private func acceptedCall(_ json: String, tools: ToolSet, id: String = "c1", repaired: Bool) async throws -> TypedToolCall {
         if repaired {
-            return await parse("invalid", tools: tools, id: id, repair: { options in
-                LanguageModelV3ToolCall(toolCallId: options.toolCall.toolCallId, toolName: "echo", input: json)
+            return try await parse("invalid", tools: tools, id: id, repair: { options in
+                LanguageModelV4ToolCall(toolCallId: options.toolCall.toolCallId, toolName: "echo", input: json)
             })
         }
-        return await parse(json, tools: tools, id: id)
+        return try await parse(json, tools: tools, id: id)
     }
 
     /// Exercise response conversion and actual persisted message decoding before resume.
     private func resumeMessages(calls: [TypedToolCall], requests: [(id: String, call: TypedToolCall)],
-                                responses: [ToolApprovalResponse]) throws -> [ModelMessage] {
+                                responses: [ToolApprovalResponse]) async throws -> [ModelMessage] {
         var content: [ContentPart] = calls.map { .toolCall($0, providerMetadata: nil) }
         content += requests.map { .toolApprovalRequest(ToolApprovalRequestOutput(approvalId: $0.id, toolCall: $0.call)) }
-        var messages = toResponseMessages(content: content, tools: nil)
+        var messages = try await toResponseMessages(content: content, tools: nil).map { $0.modelMessage }
         messages.append(.tool(ToolModelMessage(content: responses.map { .toolApprovalResponse($0) })))
         return try JSONDecoder().decode([ModelMessage].self, from: JSONEncoder().encode(messages))
     }
@@ -101,23 +103,23 @@ struct RawToolInputPropagationTests {
     /// Uses the real public entry point in each mode, not the collector/executor alone.
     private func resume(_ messages: [ModelMessage], tools: ToolSet, streaming: Bool) async throws {
         if streaming {
-            let parts: [LanguageModelV3StreamPart] = [
+            let parts: [LanguageModelV4StreamPart] = [
                 .streamStart(warnings: []),
                 .finish(finishReason: .init(unified: .stop),
-                        usage: LanguageModelV3Usage(inputTokens: .init(total: 1), outputTokens: .init(total: 1)),
+                        usage: LanguageModelV4Usage(inputTokens: .init(total: 1), outputTokens: .init(total: 1)),
                         providerMetadata: nil)
             ]
-            let stream = AsyncThrowingStream<LanguageModelV3StreamPart, Error> { continuation in
+            let stream = AsyncThrowingStream<LanguageModelV4StreamPart, Error> { continuation in
                 parts.forEach { continuation.yield($0) }; continuation.finish()
             }
-            let model = MockLanguageModelV3(doStream: .singleValue(LanguageModelV3StreamResult(stream: stream)))
-            let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
-                model: .v3(model), system: nil, messages: messages, tools: tools
+            let model = MockLanguageModelV4(doStream: .singleValue(LanguageModelV4StreamResult(stream: stream)))
+            let result: DefaultStreamTextResult<String, String> = try streamText(
+                model: model, tools: tools, instructions: nil, messages: messages
             )
-            _ = try await result.collectFullStream()
+            _ = try await convertReadableStreamToArray(result.fullStream)
         } else {
-            let _: DefaultGenerateTextResult<JSONValue> = try await generateText(
-                model: .v3(finishModel()), tools: tools, messages: messages
+            let _: DefaultGenerateTextResult<String> = try await generateText(
+                model: finishModel(), tools: tools, messages: messages
             )
         }
     }
@@ -132,13 +134,13 @@ struct RawToolInputPropagationTests {
                         let recorder = Recorder()
                         let tools = tools(recorder, dynamic: dynamic, approval: true)
                         let json = samples.last!
-                        let call = await acceptedCall(json, tools: tools, repaired: repaired)
+                        let call = try await acceptedCall(json, tools: tools, repaired: repaired)
                         #expect(call.invalid != true && call.isDynamic == dynamic && call.rawInput?.json == json)
                         let responses = decisions.enumerated().map {
                             ToolApprovalResponse(approvalId: "a\($0.offset + 1)", approved: $0.element)
                         }
-                        let messages = try resumeMessages(calls: [call], requests: [("a1", call), ("a2", call)], responses: responses)
-                        let collected = collectToolApprovals(messages: messages)
+                        let messages = try await resumeMessages(calls: [call], requests: [("a1", call), ("a2", call)], responses: responses)
+                        let collected = try collectToolApprovals(messages: messages)
                         #expect(collected.approvedToolApprovals.isEmpty && collected.deniedToolApprovals.isEmpty)
                         try await resume(messages, tools: tools, streaming: streaming)
                         #expect(await recorder.values.isEmpty)
@@ -156,15 +158,23 @@ struct RawToolInputPropagationTests {
                     let recorder = Recorder()
                     let tools = tools(recorder, dynamic: dynamic, approval: true)
                     let json = samples.last!
-                    let call = await acceptedCall(json, tools: tools, repaired: repaired)
-                    let messages = try resumeMessages(calls: [call], requests: [("a1", call)], responses: [
+                    let call = try await acceptedCall(json, tools: tools, repaired: repaired)
+                    let messages = try await resumeMessages(calls: [call], requests: [("a1", call)], responses: [
                         ToolApprovalResponse(approvalId: "a1", approved: true)
                     ])
-                    let collected = collectToolApprovals(messages: messages)
+                    let collected = try collectToolApprovals(messages: messages)
                     #expect(collected.approvedToolApprovals.count == 1)
                     #expect(collected.approvedToolApprovals.first?.toolCall.isDynamic == dynamic)
+                    let validated = try await validateApprovedToolApprovals(
+                        collected.approvedToolApprovals, tools: tools, toolApproval: nil, messages: messages,
+                        toolsContext: [:], runtimeContext: [:], refineToolInput: nil)
+                    if let invalid = validated.invalid.first { throw invalid.error }
+                    let accepted = try #require(validated.approved.first)
+                    let confirmed = try await validatedToolCallRawInput(accepted.toolCall, tool: #require(tools["echo"]))
+                    #expect(confirmed?.json == json)
                     try await resume(messages, tools: tools, streaming: streaming)
-                    #expect(await recorder.values == [ToolCallRawInput(toolCallId: "c1", toolName: "echo", json: json)])
+                    let recordedValues = await recorder.values
+                    #expect(recordedValues == [ToolCallRawInput(toolCallId: "c1", toolName: "echo", json: json)])
                 }
             }
         }
@@ -179,8 +189,8 @@ struct RawToolInputPropagationTests {
                         let recorder = Recorder()
                         let tools = tools(recorder, dynamic: dynamic, approval: true)
                         let json = samples.last!
-                        let first = await acceptedCall(json, tools: tools, id: "c1", repaired: repaired)
-                        let second = await acceptedCall(json, tools: tools, id: "c2", repaired: repaired)
+                        let first = try await acceptedCall(json, tools: tools, id: "c1", repaired: repaired)
+                        let second = try await acceptedCall(json, tools: tools, id: "c2", repaired: repaired)
                         var requests = [(id: "a1", call: first), (id: "b1", call: second)]
                         var responses = [ToolApprovalResponse(approvalId: "a1", approved: true),
                                          ToolApprovalResponse(approvalId: "b1", approved: true)]
@@ -188,7 +198,7 @@ struct RawToolInputPropagationTests {
                             requests.append(("a2", first))
                             responses.append(ToolApprovalResponse(approvalId: "a2", approved: false))
                         }
-                        let messages = try resumeMessages(calls: [first, second], requests: requests, responses: responses)
+                        let messages = try await resumeMessages(calls: [first, second], requests: requests, responses: responses)
                         try await resume(messages, tools: tools, streaming: streaming)
                         let values = await recorder.values
                         let expectedIDs = ambiguousFirst ? ["c2"] : ["c1", "c2"]
@@ -210,13 +220,14 @@ struct RawToolInputPropagationTests {
             for json in samples {
                 let recorder = Recorder()
                 let tools = tools(recorder, dynamic: dynamic)
-                let call = await parse(json, tools: tools)
+                let call = try await parse(json, tools: tools)
                 #expect(call.invalid != true)
                 #expect(call.isDynamic == dynamic)
                 #expect(call.rawInput?.json == json)
-                let output = await execute(call, tools: tools)
-                guard case .result = output else { Issue.record("Expected execution result"); continue }
-                #expect(await recorder.values == [ToolCallRawInput(toolCallId: "c1", toolName: "echo", json: json)])
+                let output = try await execute(call, tools: tools)
+                guard case .result = output?.output else { Issue.record("Expected execution result"); continue }
+                let recordedValues = await recorder.values
+                #expect(recordedValues == [ToolCallRawInput(toolCallId: "c1", toolName: "echo", json: json)])
             }
         }
     }
@@ -227,17 +238,25 @@ struct RawToolInputPropagationTests {
             for json in samples {
                 let recorder = Recorder()
                 let tools = tools(recorder, dynamic: dynamic, approval: true)
-                let call = await parse("invalid", tools: tools, repair: { options in
-                    LanguageModelV3ToolCall(toolCallId: options.toolCall.toolCallId, toolName: "echo", input: json)
+                let call = try await parse("invalid", tools: tools, repair: { options in
+                    LanguageModelV4ToolCall(toolCallId: options.toolCall.toolCallId, toolName: "echo", input: json)
                 })
                 #expect(call.rawInput?.json == json)
-                let messages = try approvalMessages(call)
-                let collected = collectToolApprovals(messages: messages)
+                let messages = try await approvalMessages(call)
+                let collected = try collectToolApprovals(messages: messages)
                 #expect(collected.approvedToolApprovals.first?.toolCall.isDynamic == dynamic)
-                let _: DefaultGenerateTextResult<JSONValue> = try await generateText(
-                    model: .v3(finishModel()), tools: tools, messages: messages
+                let validated = try await validateApprovedToolApprovals(
+                    collected.approvedToolApprovals, tools: tools, toolApproval: nil, messages: messages,
+                    toolsContext: [:], runtimeContext: [:], refineToolInput: nil)
+                if let invalid = validated.invalid.first { throw invalid.error }
+                let accepted = try #require(validated.approved.first)
+                let confirmed = try await validatedToolCallRawInput(accepted.toolCall, tool: #require(tools["echo"]))
+                #expect(confirmed?.json == json)
+                let _: DefaultGenerateTextResult<String> = try await generateText(
+                    model: finishModel(), tools: tools, messages: messages
                 )
-                #expect(await recorder.values == [ToolCallRawInput(toolCallId: "c1", toolName: "echo", json: json)])
+                let recordedValues = await recorder.values
+                #expect(recordedValues == [ToolCallRawInput(toolCallId: "c1", toolName: "echo", json: json)])
             }
         }
     }
@@ -249,23 +268,24 @@ struct RawToolInputPropagationTests {
                 let json = samples.last!
                 let recorder = Recorder()
                 let tools = tools(recorder, dynamic: dynamic, approval: approval)
-                let parts: [LanguageModelV3StreamPart] = [
+                let parts: [LanguageModelV4StreamPart] = [
                     .streamStart(warnings: []),
-                    .toolCall(LanguageModelV3ToolCall(toolCallId: "c1", toolName: "echo", input: json)),
+                    .toolCall(LanguageModelV4ToolCall(toolCallId: "c1", toolName: "echo", input: json)),
                     .finish(finishReason: .init(unified: .toolCalls),
-                            usage: LanguageModelV3Usage(inputTokens: .init(total: 1), outputTokens: .init(total: 1)),
+                            usage: LanguageModelV4Usage(inputTokens: .init(total: 1), outputTokens: .init(total: 1)),
                             providerMetadata: nil)
                 ]
-                let stream = AsyncThrowingStream<LanguageModelV3StreamPart, Error> { continuation in
+                let stream = AsyncThrowingStream<LanguageModelV4StreamPart, Error> { continuation in
                     parts.forEach { continuation.yield($0) }; continuation.finish()
                 }
-                let model = MockLanguageModelV3(doStream: .singleValue(LanguageModelV3StreamResult(stream: stream)))
-                let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
-                    model: .v3(model), prompt: "test", tools: tools,
-                    experimentalApprove: { _ in .approve }
+                let model = MockLanguageModelV4(doStream: .singleValue(LanguageModelV4StreamResult(stream: stream)))
+                let result: DefaultStreamTextResult<String, String> = try streamText(
+                    model: model, tools: tools, prompt: "test",
+                    toolApproval: .generic { _ in .approved() }
                 )
-                _ = try await result.collectFullStream()
-                #expect(await recorder.values == [ToolCallRawInput(toolCallId: "c1", toolName: "echo", json: json)])
+                _ = try await convertReadableStreamToArray(result.fullStream)
+                let recordedValues = await recorder.values
+                #expect(recordedValues == [ToolCallRawInput(toolCallId: "c1", toolName: "echo", json: json)])
             }
         }
     }
@@ -275,16 +295,16 @@ struct RawToolInputPropagationTests {
         let recorder = Recorder()
         let tools = tools(recorder)
         for json in ["{", "[]", String(repeating: " ", count: ToolCallRawInput.maximumUTF8Bytes + 1)] {
-            let call = await parse(json, tools: tools)
+            let call = try await parse(json, tools: tools)
             #expect(call.invalid == true)
             #expect(call.rawInput == nil)
-            _ = await execute(call, tools: tools)
+            _ = try await execute(call, tools: tools)
         }
-        let call = await parse("invalid", tools: tools, repair: { _ in
-            LanguageModelV3ToolCall(toolCallId: "different-call", toolName: "echo", input: "{}")
+        let call = try await parse("invalid", tools: tools, repair: { _ in
+            LanguageModelV4ToolCall(toolCallId: "different-call", toolName: "echo", input: "{}")
         })
         #expect(call.invalid == true)
-        _ = await execute(call, tools: tools)
+        _ = try await execute(call, tools: tools)
         #expect(await recorder.values.isEmpty)
     }
 
@@ -292,7 +312,7 @@ struct RawToolInputPropagationTests {
     func forgedOrStaleProvenance() async throws {
         let recorder = Recorder()
         let tools = tools(recorder)
-        let valid = await parse("{\"n\":1}", tools: tools)
+        let valid = try await parse("{\"n\":1}", tools: tools)
         for raw in [
             ToolCallRawInput(toolCallId: "other", toolName: "echo", json: "{\"n\":1}"),
             ToolCallRawInput(toolCallId: "c1", toolName: "other", json: "{\"n\":1}"),
@@ -301,21 +321,21 @@ struct RawToolInputPropagationTests {
             ToolCallRawInput(toolCallId: "c1", toolName: "echo", json: String(repeating: " ", count: ToolCallRawInput.maximumUTF8Bytes + 1))
         ] {
             let call = TypedToolCall.static(StaticToolCall(toolCallId: "c1", toolName: "echo", input: valid.input, rawInput: raw))
-            _ = await execute(call, tools: tools)
-            let _: DefaultGenerateTextResult<JSONValue> = try await generateText(
-                model: .v3(finishModel()), tools: tools, messages: approvalMessages(call)
+            _ = try await execute(call, tools: tools)
+            let _: DefaultGenerateTextResult<String> = try await generateText(
+                model: finishModel(), tools: tools, messages: await approvalMessages(call)
             )
         }
-        _ = await execute(valid, tools: self.tools(recorder, dynamic: true))
+        _ = try await execute(valid, tools: self.tools(recorder, dynamic: true))
         let staleTools: ToolSet = ["echo": Tool(
             inputSchema: FlexibleSchema(jsonSchema(.object(["type": .string("object"), "required": .array([.string("missing")])]))),
             execute: { _, options in await recorder.append(options.rawInput); return .value(.null) }
         )]
-        _ = await execute(valid, tools: staleTools)
-        let _: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(finishModel()), tools: staleTools, messages: approvalMessages(valid)
+        _ = try await execute(valid, tools: staleTools)
+        let _: DefaultGenerateTextResult<String> = try await generateText(
+            model: finishModel(), tools: staleTools, messages: await approvalMessages(valid)
         )
-        _ = await execute(valid, tools: tools, abort: { true })
+        _ = try await execute(valid, tools: tools, abort: { true })
         #expect(await recorder.values.isEmpty)
     }
 
@@ -331,13 +351,13 @@ struct RawToolInputPropagationTests {
         let tools: ToolSet = ["echo": Tool(inputSchema: FlexibleSchema(schema), execute: { _, options in
             await recorder.append(options.rawInput); return .value(.null)
         })]
-        let call = await parse(samples[0], tools: tools)
+        let call = try await parse(samples[0], tools: tools)
         await gate.arm()
-        let task = Task { await execute(call, tools: tools) }
+        let task = Task { try await execute(call, tools: tools) }
         await gate.waitUntilHeld()
         task.cancel()
         await gate.release()
-        _ = await task.value
+        _ = try await task.value
         #expect(await recorder.values.isEmpty)
     }
 
@@ -345,21 +365,23 @@ struct RawToolInputPropagationTests {
     func deniedOrAmbiguousResume() async throws {
         let recorder = Recorder()
         let tools = tools(recorder, approval: true)
-        let call = await parse(samples[0], tools: tools)
-        let denied = try approvalMessages(call, approved: false)
-        let _: DefaultGenerateTextResult<JSONValue> = try await generateText(model: .v3(finishModel()), tools: tools, messages: denied)
-        var ambiguous = try approvalMessages(call)
+        let call = try await parse(samples[0], tools: tools)
+        let denied = try await approvalMessages(call, approved: false)
+        let _: DefaultGenerateTextResult<String> = try await generateText(model: finishModel(), tools: tools, messages: denied)
+        var ambiguous = try await approvalMessages(call)
         ambiguous.append(.tool(ToolModelMessage(content: [
             .toolApprovalResponse(ToolApprovalResponse(approvalId: "a1", approved: true)),
             .toolApprovalResponse(ToolApprovalResponse(approvalId: "a1", approved: true))
         ])))
-        #expect(collectToolApprovals(messages: ambiguous).approvedToolApprovals.isEmpty)
-        let _: DefaultGenerateTextResult<JSONValue> = try await generateText(model: .v3(finishModel()), tools: tools, messages: ambiguous)
-        var unknown = try approvalMessages(call)
+        #expect(try collectToolApprovals(messages: ambiguous).approvedToolApprovals.isEmpty)
+        let _: DefaultGenerateTextResult<String> = try await generateText(model: finishModel(), tools: tools, messages: ambiguous)
+        var unknown = try await approvalMessages(call)
         unknown[unknown.count - 1] = .tool(ToolModelMessage(content: [
             .toolApprovalResponse(ToolApprovalResponse(approvalId: "unknown", approved: true))
         ]))
-        let _: DefaultGenerateTextResult<JSONValue> = try await generateText(model: .v3(finishModel()), tools: tools, messages: unknown)
+        await #expect(throws: InvalidToolApprovalError.self) {
+            let _: DefaultGenerateTextResult<String> = try await generateText(model: finishModel(), tools: tools, messages: unknown)
+        }
         #expect(await recorder.values.isEmpty)
     }
 
@@ -368,12 +390,12 @@ struct RawToolInputPropagationTests {
         let recorder = Recorder()
         let tools = tools(recorder)
         let call = TypedToolCall.static(StaticToolCall(toolCallId: "c1", toolName: "echo", input: .object([:])))
-        let collected = collectToolApprovals(messages: try approvalMessages(call))
+        let collected = try collectToolApprovals(messages: try await approvalMessages(call))
         #expect(collected.approvedToolApprovals.first?.toolCall.rawInput == nil)
-        _ = await execute(call, tools: tools)
+        _ = try await execute(call, tools: tools)
         #expect(await recorder.values.count == 1)
         #expect(await recorder.values.first! == nil)
-        let empty = await parse("", tools: tools)
+        let empty = try await parse("", tools: tools)
         #expect(empty.invalid != true && empty.rawInput == nil)
     }
 }

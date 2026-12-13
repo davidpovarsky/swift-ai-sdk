@@ -164,21 +164,6 @@ private final class StreamTextLogEncoder {
 
 // MARK: - Helpers
 
-private extension SharedV3Warning {
-    func codeDescription() -> String {
-        switch self {
-        case let .unsupported(feature, details):
-            if let details { return "unsupported(\(feature)): \(details)" }
-            return "unsupported(\(feature))"
-        case let .compatibility(feature, details):
-            if let details { return "compatibility(\(feature)): \(details)" }
-            return "compatibility(\(feature))"
-        case let .other(message):
-            return "other(\(message))"
-        }
-    }
-}
-
 private extension SharedV4Warning {
     func codeDescription() -> String {
         switch self {
@@ -247,8 +232,8 @@ private extension LanguageModelUsage {
         if let inputTokens { parts.append("input=\(inputTokens)") }
         if let outputTokens { parts.append("output=\(outputTokens)") }
         if let totalTokens { parts.append("total=\(totalTokens)") }
-        if let reasoningTokens { parts.append("reasoning=\(reasoningTokens)") }
-        if let cachedInputTokens { parts.append("cached=\(cachedInputTokens)") }
+        if let reasoningTokens = outputTokenDetails.reasoningTokens { parts.append("reasoning=\(reasoningTokens)") }
+        if let cachedInputTokens = inputTokenDetails.cacheReadTokens { parts.append("cached=\(cachedInputTokens)") }
         return parts.isEmpty ? "" : parts.joined(separator: " ")
     }
 }
