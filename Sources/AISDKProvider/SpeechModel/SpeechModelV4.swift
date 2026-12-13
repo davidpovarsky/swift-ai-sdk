@@ -5,7 +5,7 @@ import Foundation
 
  Port of `@ai-sdk/provider/src/speech-model/v4/speech-model-v4.ts`.
  */
-public protocol SpeechModelV4: Sendable {
+public protocol SpeechModelV4: SpeechModelConvertible {
     var specificationVersion: String { get }
     var provider: String { get }
     var modelId: String { get }
@@ -20,6 +20,8 @@ extension SpeechModelV4 {
 public struct SpeechModelV4Result: Sendable {
     public let audio: SpeechModelV4Audio
     public let warnings: [SharedV4Warning]
+    /// Usage information reported by the provider, in its native JSON shape.
+    public let usage: JSONObject?
     public let request: RequestInfo?
     public let response: ResponseInfo
     public let providerMetadata: [String: JSONObject]?
@@ -27,12 +29,14 @@ public struct SpeechModelV4Result: Sendable {
     public init(
         audio: SpeechModelV4Audio,
         warnings: [SharedV4Warning] = [],
+        usage: JSONObject? = nil,
         request: RequestInfo? = nil,
         response: ResponseInfo,
         providerMetadata: [String: JSONObject]? = nil
     ) {
         self.audio = audio
         self.warnings = warnings
+        self.usage = usage
         self.request = request
         self.response = response
         self.providerMetadata = providerMetadata
@@ -49,13 +53,13 @@ public struct SpeechModelV4Result: Sendable {
     public struct ResponseInfo: @unchecked Sendable {
         public let timestamp: Date
         public let modelId: String
-        public let headers: SharedV2Headers?
+        public let headers: SharedV4Headers?
         public let body: Any?
 
         public init(
             timestamp: Date,
             modelId: String,
-            headers: SharedV2Headers? = nil,
+            headers: SharedV4Headers? = nil,
             body: Any? = nil
         ) {
             self.timestamp = timestamp

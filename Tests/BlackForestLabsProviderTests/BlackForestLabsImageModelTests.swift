@@ -18,11 +18,12 @@ struct BlackForestLabsImageModelTests {
     }
 
     private func makeModel(
-        modelId: BlackForestLabsImageModelId = "test-model",
+        modelId: BlackForestLabsImageModelId = "flux-pro",
         pollIntervalMillis: Int? = nil,
         pollTimeoutMillis: Int? = nil,
         headers: (@Sendable () -> [String: String?])? = { ["x-key": "test-key"] },
         fetch: FetchFunction? = nil,
+        clock: any Clock<Duration> = ContinuousClock(),
         currentDate: @escaping @Sendable () -> Date = { Date(timeIntervalSince1970: 1_704_067_200) } // 2024-01-01
     ) -> BlackForestLabsImageModel {
         BlackForestLabsImageModel(
@@ -34,6 +35,7 @@ struct BlackForestLabsImageModelTests {
                 fetch: fetch,
                 pollIntervalMillis: pollIntervalMillis,
                 pollTimeoutMillis: pollTimeoutMillis,
+                clock: clock,
                 currentDate: currentDate
             )
         )
@@ -63,7 +65,7 @@ struct BlackForestLabsImageModelTests {
         let fetch: FetchFunction = { request in
             await capture.record(request)
             let url = request.url!.absoluteString
-            if url == "https://api.example.com/v1/test-model" {
+            if url == "https://api.example.com/v1/flux-pro" {
                 let response = HTTPURLResponse(
                     url: request.url!,
                     statusCode: 200,
@@ -98,7 +100,7 @@ struct BlackForestLabsImageModelTests {
         let model = makeModel(fetch: fetch)
 
         _ = try await model.doGenerate(
-            options: ImageModelV3CallOptions(
+            options: ImageModelV4CallOptions(
                 prompt: "A cute baby sea otter",
                 n: 1,
                 size: nil,
@@ -122,7 +124,7 @@ struct BlackForestLabsImageModelTests {
             return
         }
 
-        #expect(first.url?.absoluteString == "https://api.example.com/v1/test-model")
+        #expect(first.url?.absoluteString == "https://api.example.com/v1/flux-pro")
         #expect(json["prompt"] as? String == "A cute baby sea otter")
         #expect(json["aspect_ratio"] as? String == "16:9")
         #expect(json["prompt_upsampling"] as? Bool == true)
@@ -152,7 +154,7 @@ struct BlackForestLabsImageModelTests {
 
         let fetch: FetchFunction = { request in
             let url = request.url!.absoluteString
-            if url == "https://api.example.com/v1/test-model" {
+            if url == "https://api.example.com/v1/flux-pro" {
                 await capture.storeSubmit(request)
                 let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
                 return FetchResponse(body: .data(submitData), urlResponse: response)
@@ -217,7 +219,7 @@ struct BlackForestLabsImageModelTests {
         let fetch: FetchFunction = { request in
             await capture.record(request)
             let url = request.url!.absoluteString
-            if url == "https://api.example.com/v1/test-model" {
+            if url == "https://api.example.com/v1/flux-pro" {
                 let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
                 return FetchResponse(body: .data(submitData), urlResponse: response)
             }
@@ -246,7 +248,7 @@ struct BlackForestLabsImageModelTests {
         let calls = await capture.all()
         #expect(calls.count == 3)
         #expect(calls[0].httpMethod == "POST")
-        #expect(calls[0].url?.absoluteString == "https://api.example.com/v1/test-model")
+        #expect(calls[0].url?.absoluteString == "https://api.example.com/v1/flux-pro")
         #expect(calls[1].httpMethod == "GET")
         #expect(calls[1].url?.absoluteString == "https://api.example.com/poll?id=req-123")
         #expect(calls[2].httpMethod == "GET")
@@ -277,7 +279,7 @@ struct BlackForestLabsImageModelTests {
         let fetch: FetchFunction = { request in
             await capture.record(request)
             let url = request.url!.absoluteString
-            if url == "https://api.example.com/v1/test-model" {
+            if url == "https://api.example.com/v1/flux-pro" {
                 let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
                 return FetchResponse(body: .data(submitData), urlResponse: response)
             }
@@ -346,7 +348,7 @@ struct BlackForestLabsImageModelTests {
         let fetch: FetchFunction = { request in
             await capture.record(request)
             let url = request.url!.absoluteString
-            if url == "https://api.example.com/v1/test-model" {
+            if url == "https://api.example.com/v1/flux-pro" {
                 let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
                 return FetchResponse(body: .data(submitData), urlResponse: response)
             }
@@ -407,7 +409,7 @@ struct BlackForestLabsImageModelTests {
 
         let fetch: FetchFunction = { request in
             let url = request.url!.absoluteString
-            if url == "https://api.example.com/v1/test-model" {
+            if url == "https://api.example.com/v1/flux-pro" {
                 let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
                 return FetchResponse(body: .data(submitData), urlResponse: response)
             }
@@ -449,7 +451,7 @@ struct BlackForestLabsImageModelTests {
         ])
 
         let response = HTTPURLResponse(
-            url: URL(string: "https://api.example.com/v1/test-model")!,
+            url: URL(string: "https://api.example.com/v1/flux-pro")!,
             statusCode: 400,
             httpVersion: "HTTP/1.1",
             headerFields: ["Content-Type": "application/json"]
@@ -457,7 +459,7 @@ struct BlackForestLabsImageModelTests {
 
         let fetch: FetchFunction = { request in
             let url = request.url!.absoluteString
-            if url == "https://api.example.com/v1/test-model" {
+            if url == "https://api.example.com/v1/flux-pro" {
                 return FetchResponse(body: .data(responseData), urlResponse: response)
             }
 
@@ -473,7 +475,7 @@ struct BlackForestLabsImageModelTests {
         } catch let error as APICallError {
             #expect(error.message == "{\"error\":\"Invalid prompt\"}")
             #expect(error.statusCode == 400)
-            #expect(error.url == "https://api.example.com/v1/test-model")
+            #expect(error.url == "https://api.example.com/v1/flux-pro")
         } catch {
             Issue.record("Expected APICallError, got: \(error)")
         }
@@ -494,7 +496,7 @@ struct BlackForestLabsImageModelTests {
 
         let fetch: FetchFunction = { request in
             let url = request.url!.absoluteString
-            if url == "https://api.example.com/v1/test-model" {
+            if url == "https://api.example.com/v1/flux-pro" {
                 let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
                 return FetchResponse(body: .data(submitData), urlResponse: response)
             }
@@ -551,7 +553,7 @@ struct BlackForestLabsImageModelTests {
         let fetch: FetchFunction = { request in
             await capture.record(request)
             let url = request.url!.absoluteString
-            if url == "https://api.example.com/v1/test-model" {
+            if url == "https://api.example.com/v1/flux-pro" {
                 let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
                 return FetchResponse(body: .data(submitData), urlResponse: response)
             }
@@ -576,13 +578,32 @@ struct BlackForestLabsImageModelTests {
             throw CancellationError()
         }
 
-        let model = makeModel(pollIntervalMillis: 1, pollTimeoutMillis: 1000, fetch: fetch)
+        let clock = ManualClock()
+        var sleeps = clock.sleeps.makeAsyncIterator()
+        let model = makeModel(pollIntervalMillis: 1, pollTimeoutMillis: 1000, fetch: fetch, clock: clock)
+        let generation = Task {
+            try await model.doGenerate(options: .init(prompt: "p", n: 1, aspectRatio: "1:1", providerOptions: [:]))
+        }
+        defer { generation.cancel() }
 
-        _ = try await model.doGenerate(options: .init(prompt: "p", n: 1, aspectRatio: "1:1", providerOptions: [:]))
+        for _ in 0..<2 {
+            let deadline = clock.now.advanced(by: .milliseconds(1))
+            while let scheduled = await sleeps.next() {
+                if scheduled == deadline { break }
+            }
+            clock.advance(by: .milliseconds(1))
+        }
+        let result = try await generation.value
 
         let calls = await capture.all()
         let pollCalls = calls.filter { $0.httpMethod == "GET" && ($0.url?.absoluteString.hasPrefix("https://api.example.com/poll") == true) }
         #expect(pollCalls.count == 3)
+        switch result.images {
+        case .binary(let images):
+            #expect(images == [imageBytes])
+        default:
+            Issue.record("Expected binary images")
+        }
     }
 
     @Test("uses configured pollTimeoutMillis and pollIntervalMillis to time out")
@@ -603,7 +624,7 @@ struct BlackForestLabsImageModelTests {
         let fetch: FetchFunction = { request in
             await capture.record(request)
             let url = request.url!.absoluteString
-            if url == "https://api.example.com/v1/test-model" {
+            if url == "https://api.example.com/v1/flux-pro" {
                 let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
                 return FetchResponse(body: .data(submitData), urlResponse: response)
             }
@@ -619,16 +640,28 @@ struct BlackForestLabsImageModelTests {
 
         let pollIntervalMillis = 10
         let pollTimeoutMillis = 25
-        let model = makeModel(pollIntervalMillis: pollIntervalMillis, pollTimeoutMillis: pollTimeoutMillis, fetch: fetch)
+        let clock = ManualClock()
+        var sleeps = clock.sleeps.makeAsyncIterator()
+        let model = makeModel(pollIntervalMillis: pollIntervalMillis, pollTimeoutMillis: pollTimeoutMillis, fetch: fetch, clock: clock)
+        let generation = Task {
+            try await model.doGenerate(options: .init(prompt: "p", n: 1, aspectRatio: "1:1", providerOptions: [:]))
+        }
+        defer { generation.cancel() }
 
+        for step in [10, 10, 5] {
+            let deadline = clock.now.advanced(by: .milliseconds(pollIntervalMillis))
+            while let scheduled = await sleeps.next() {
+                if scheduled == deadline { break }
+            }
+            clock.advance(by: .milliseconds(step))
+        }
         await #expect(throws: InvalidResponseDataError.self) {
-            _ = try await model.doGenerate(options: .init(prompt: "p", n: 1, aspectRatio: "1:1", providerOptions: [:]))
+            _ = try await generation.value
         }
 
         let calls = await capture.all()
         let pollCalls = calls.filter { $0.httpMethod == "GET" && ($0.url?.absoluteString.hasPrefix("https://api.example.com/poll") == true) }
-        #expect(pollCalls.count == Int(ceil(Double(pollTimeoutMillis) / Double(pollIntervalMillis))))
-
+        #expect(pollCalls.count == 3)
         let imageCalls = calls.filter { $0.url?.absoluteString.hasPrefix("https://api.example.com/image.png") == true }
         #expect(imageCalls.count == 0)
     }
@@ -646,7 +679,7 @@ struct BlackForestLabsImageModelTests {
 
         let fetch: FetchFunction = { request in
             let url = request.url!.absoluteString
-            if url == "https://api.example.com/v1/test-model" {
+            if url == "https://api.example.com/v1/flux-pro" {
                 let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
                 return FetchResponse(body: .data(submitData), urlResponse: response)
             }
@@ -688,7 +721,7 @@ struct BlackForestLabsImageModelTests {
 
         let fetch: FetchFunction = { request in
             let url = request.url!.absoluteString
-            if url == "https://api.example.com/v1/test-model" {
+            if url == "https://api.example.com/v1/flux-pro" {
                 if let body = request.httpBody,
                    let json = try JSONSerialization.jsonObject(with: body) as? [String: Any] {
                     await capture.store(aspectRatio: json["aspect_ratio"] as? String)
@@ -725,7 +758,7 @@ struct BlackForestLabsImageModelTests {
 
         let model = makeModel(fetch: fetch)
         let result = try await model.doGenerate(
-            options: ImageModelV3CallOptions(
+            options: ImageModelV4CallOptions(
                 prompt: "p",
                 n: 1,
                 size: "1024x1024",
@@ -736,7 +769,7 @@ struct BlackForestLabsImageModelTests {
         )
 
         #expect(result.warnings == [
-            SharedV3Warning.unsupported(
+            SharedV4Warning.unsupported(
                 feature: "size",
                 details: "Deriving aspect_ratio from size. Use the width and height provider options to specify dimensions for models that support them."
             )
@@ -759,7 +792,7 @@ struct BlackForestLabsImageModelTests {
 
         let fetch: FetchFunction = { request in
             let url = request.url!.absoluteString
-            if url == "https://api.example.com/v1/test-model" {
+            if url == "https://api.example.com/v1/flux-pro" {
                 let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
                 return FetchResponse(body: .data(submitData), urlResponse: response)
             }
@@ -775,7 +808,7 @@ struct BlackForestLabsImageModelTests {
 
         await #expect(throws: InvalidResponseDataError.self) {
             _ = try await model.doGenerate(
-                options: ImageModelV3CallOptions(
+                options: ImageModelV4CallOptions(
                     prompt: "p",
                     n: 1,
                     size: nil,
@@ -791,7 +824,69 @@ struct BlackForestLabsImageModelTests {
     func constructorMetadata() throws {
         let model = makeModel()
         #expect(model.provider == "black-forest-labs.image")
-        #expect(model.modelId == "test-model")
-        #expect(model.specificationVersion == "v3")
+        #expect(model.modelId == "flux-pro")
+        #expect(model.specificationVersion == "v4")
+    }
+}
+
+private final class ManualClock: Clock, @unchecked Sendable {
+    typealias Instant = ContinuousClock.Instant
+    typealias Duration = Swift.Duration
+
+    private struct Sleep {
+        let deadline: Instant
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private let lock = NSLock()
+    private var instant = ContinuousClock().now
+    private var sleepers: [UUID: Sleep] = [:]
+    let sleeps: AsyncStream<Instant>
+    private let scheduled: AsyncStream<Instant>.Continuation
+
+    init() {
+        let stream = AsyncStream<Instant>.makeStream()
+        sleeps = stream.stream
+        scheduled = stream.continuation
+    }
+
+    deinit { scheduled.finish() }
+
+    var now: Instant { lock.withLock { instant } }
+    var minimumResolution: Duration { .nanoseconds(1) }
+
+    func sleep(until deadline: Instant, tolerance: Duration?) async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let result: Result<Void, Error>? = lock.withLock {
+                    if Task.isCancelled { return .failure(CancellationError()) }
+                    if deadline <= instant { return .success(()) }
+                    sleepers[id] = Sleep(deadline: deadline, continuation: continuation)
+                    return nil
+                }
+                if let result {
+                    continuation.resume(with: result)
+                } else {
+                    scheduled.yield(deadline)
+                }
+            }
+        } onCancel: {
+            let continuation = self.lock.withLock {
+                self.sleepers.removeValue(forKey: id)?.continuation
+            }
+            continuation?.resume(throwing: CancellationError())
+        }
+    }
+
+    func advance(by duration: Duration) {
+        precondition(duration >= .zero)
+        let continuations = lock.withLock {
+            instant = instant.advanced(by: duration)
+            let ready = sleepers.filter { $0.value.deadline <= instant }
+            for id in ready.keys { sleepers.removeValue(forKey: id) }
+            return ready.values.map(\.continuation)
+        }
+        for continuation in continuations { continuation.resume() }
     }
 }

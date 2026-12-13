@@ -2,32 +2,47 @@ import Foundation
 import AISDKProvider
 import AISDKProviderUtils
 import OpenAIProvider
+@_exported import struct OpenAIProvider.OpenAILanguageModelChatOptions
+@_exported import struct OpenAIProvider.OpenAILanguageModelResponsesOptions
+import DeepSeekProvider
 
 /// Settings for configuring the Azure OpenAI provider.
 /// Mirrors `packages/azure/src/azure-openai-provider.ts`.
 public struct AzureProviderSettings: Sendable {
     public var resourceName: String?
     public var baseURL: String?
+    public var maiBaseURL: String?
+    public var speechBaseURL: String?
     public var apiKey: String?
+    public var tokenProvider: (@Sendable () async throws -> String)?
     public var headers: [String: String]?
     public var fetch: FetchFunction?
+    public var webSocket: WebSocketConstructor?
     public var apiVersion: String?
     public var useDeploymentBasedUrls: Bool
 
     public init(
         resourceName: String? = nil,
         baseURL: String? = nil,
+        maiBaseURL: String? = nil,
+        speechBaseURL: String? = nil,
         apiKey: String? = nil,
+        tokenProvider: (@Sendable () async throws -> String)? = nil,
         headers: [String: String]? = nil,
         fetch: FetchFunction? = nil,
+        webSocket: WebSocketConstructor? = nil,
         apiVersion: String? = nil,
         useDeploymentBasedUrls: Bool = false
     ) {
         self.resourceName = resourceName
         self.baseURL = baseURL
+        self.maiBaseURL = maiBaseURL
+        self.speechBaseURL = speechBaseURL
         self.apiKey = apiKey
+        self.tokenProvider = tokenProvider
         self.headers = headers
         self.fetch = fetch
+        self.webSocket = webSocket
         self.apiVersion = apiVersion
         self.useDeploymentBasedUrls = useDeploymentBasedUrls
     }
@@ -35,27 +50,30 @@ public struct AzureProviderSettings: Sendable {
 
 /// Azure OpenAI provider implementation.
 /// Mirrors `packages/azure/src/azure-openai-provider.ts`.
-public final class AzureProvider: ProviderV3 {
+public final class AzureProvider: ProviderV4 {
     private let chatFactory: @Sendable (OpenAIChatModelId) -> OpenAIChatLanguageModel
+    private let deepseekFactory: @Sendable (DeepSeekChatModelId) -> DeepSeekChatLanguageModel
     private let responsesFactory: @Sendable (OpenAIResponsesModelId) -> OpenAIResponsesLanguageModel
     private let completionFactory: @Sendable (OpenAICompletionModelId) -> OpenAICompletionLanguageModel
     private let embeddingFactory: @Sendable (OpenAIEmbeddingModelId) -> OpenAIEmbeddingModel
-    private let imageFactory: @Sendable (OpenAIImageModelId) -> OpenAIImageModel
-    private let transcriptionFactory: @Sendable (OpenAITranscriptionModelId) -> OpenAITranscriptionModel
-    private let speechFactory: @Sendable (OpenAISpeechModelId) -> OpenAISpeechModel
+    private let imageFactory: @Sendable (String) -> AzureImageModel
+    private let transcriptionFactory: @Sendable (String) -> AzureTranscriptionModel
+    private let speechFactory: @Sendable (String) -> AzureSpeechModel
     public let tools: AzureProviderTools
 
     init(
         chatFactory: @escaping @Sendable (OpenAIChatModelId) -> OpenAIChatLanguageModel,
+        deepseekFactory: @escaping @Sendable (DeepSeekChatModelId) -> DeepSeekChatLanguageModel,
         responsesFactory: @escaping @Sendable (OpenAIResponsesModelId) -> OpenAIResponsesLanguageModel,
         completionFactory: @escaping @Sendable (OpenAICompletionModelId) -> OpenAICompletionLanguageModel,
         embeddingFactory: @escaping @Sendable (OpenAIEmbeddingModelId) -> OpenAIEmbeddingModel,
-        imageFactory: @escaping @Sendable (OpenAIImageModelId) -> OpenAIImageModel,
-        transcriptionFactory: @escaping @Sendable (OpenAITranscriptionModelId) -> OpenAITranscriptionModel,
-        speechFactory: @escaping @Sendable (OpenAISpeechModelId) -> OpenAISpeechModel,
+        imageFactory: @escaping @Sendable (String) -> AzureImageModel,
+        transcriptionFactory: @escaping @Sendable (String) -> AzureTranscriptionModel,
+        speechFactory: @escaping @Sendable (String) -> AzureSpeechModel,
         tools: AzureProviderTools
     ) {
         self.chatFactory = chatFactory
+        self.deepseekFactory = deepseekFactory
         self.responsesFactory = responsesFactory
         self.completionFactory = completionFactory
         self.embeddingFactory = embeddingFactory
@@ -65,40 +83,44 @@ public final class AzureProvider: ProviderV3 {
         self.tools = tools
     }
 
-    public func languageModel(modelId: String) throws -> any LanguageModelV3 {
+    public func languageModel(modelId: String) throws -> any LanguageModelV4 {
+        responsesFactory(OpenAIResponsesModelId(rawValue: modelId))
+    }
+
+    public func chatModel(modelId: String) throws -> any LanguageModelV4 {
         chatFactory(OpenAIChatModelId(rawValue: modelId))
     }
 
-    public func chatModel(modelId: String) throws -> any LanguageModelV3 {
-        chatFactory(OpenAIChatModelId(rawValue: modelId))
-    }
-
-    public func completionModel(modelId: String) -> any LanguageModelV3 {
+    public func completionModel(modelId: String) -> any LanguageModelV4 {
         completionFactory(OpenAICompletionModelId(rawValue: modelId))
     }
 
-    public func textEmbeddingModel(modelId: String) throws -> any EmbeddingModelV3<String> {
+    public func embeddingModel(modelId: String) throws -> any EmbeddingModelV4 {
         embeddingFactory(OpenAIEmbeddingModelId(rawValue: modelId))
     }
 
-    public func imageModel(modelId: String) throws -> any ImageModelV3 {
-        imageFactory(OpenAIImageModelId(rawValue: modelId))
+    public func imageModel(modelId: String) throws -> any ImageModelV4 {
+        imageFactory(modelId)
     }
 
-    public func transcriptionModel(modelId: String) -> any TranscriptionModelV3 {
-        transcriptionFactory(OpenAITranscriptionModelId(rawValue: modelId))
+    public func transcriptionModel(modelId: String) throws -> (any TranscriptionModelV4)? {
+        transcriptionFactory(modelId)
     }
 
-    public func speechModel(modelId: String) -> any SpeechModelV3 {
-        speechFactory(OpenAISpeechModelId(rawValue: modelId))
+    public func speechModel(modelId: String) throws -> (any SpeechModelV4)? {
+        speechFactory(modelId)
     }
 
-    public func callAsFunction(_ modelId: String) throws -> any LanguageModelV3 {
+    public func callAsFunction(_ modelId: String) throws -> any LanguageModelV4 {
         try languageModel(modelId: modelId)
     }
 
     public func chat(_ modelId: OpenAIChatModelId) -> OpenAIChatLanguageModel {
         chatFactory(modelId)
+    }
+
+    public func deepseek(_ modelId: DeepSeekChatModelId) -> DeepSeekChatLanguageModel {
+        deepseekFactory(modelId)
     }
 
     public func responses(_ modelId: OpenAIResponsesModelId) -> OpenAIResponsesLanguageModel {
@@ -109,179 +131,133 @@ public final class AzureProvider: ProviderV3 {
         completionFactory(modelId)
     }
 
-    @available(*, deprecated, message: "Use textEmbedding instead.")
     public func embedding(_ modelId: OpenAIEmbeddingModelId) -> OpenAIEmbeddingModel {
         embeddingFactory(modelId)
     }
 
-    public func textEmbedding(_ modelId: OpenAIEmbeddingModelId) -> OpenAIEmbeddingModel {
+    public func embeddingModel(_ modelId: OpenAIEmbeddingModelId) -> OpenAIEmbeddingModel {
         embeddingFactory(modelId)
     }
 
-    public func image(_ modelId: OpenAIImageModelId) -> OpenAIImageModel {
+    public func image(_ modelId: String) -> AzureImageModel {
         imageFactory(modelId)
     }
 
-    public func imageModel(_ modelId: OpenAIImageModelId) -> OpenAIImageModel {
+    public func imageModel(_ modelId: String) -> AzureImageModel {
         imageFactory(modelId)
     }
 
-    public func transcription(_ modelId: OpenAITranscriptionModelId) -> OpenAITranscriptionModel {
+    public func transcription(_ modelId: String) -> AzureTranscriptionModel {
         transcriptionFactory(modelId)
     }
 
-    public func speech(_ modelId: OpenAISpeechModelId) -> OpenAISpeechModel {
+    public func transcriptionModel(_ modelId: String) -> AzureTranscriptionModel {
+        transcriptionFactory(modelId)
+    }
+
+    public func speech(_ modelId: String) -> AzureSpeechModel {
+        speechFactory(modelId)
+    }
+
+    public func speechModel(_ modelId: String) -> AzureSpeechModel {
         speechFactory(modelId)
     }
 }
 
-public func createAzureProvider(settings: AzureProviderSettings = .init()) -> AzureProvider {
-    func defaultAzureFetchFunction() -> FetchFunction {
-        { request in
-            let session = URLSession.shared
-
-            if #available(macOS 12.0, iOS 15.0, tvOS 15.0, watchOS 8.0, *) {
-                let (bytes, response) = try await session.bytes(for: request)
-                let stream = AsyncThrowingStream<Data, Error> { continuation in
-                    Task {
-                        var buffer = Data()
-                        buffer.reserveCapacity(16_384)
-
-                        do {
-                            for try await byte in bytes {
-                                buffer.append(byte)
-
-                                if buffer.count >= 16_384 {
-                                    continuation.yield(buffer)
-                                    buffer.removeAll(keepingCapacity: true)
-                                }
-                            }
-
-                            if !buffer.isEmpty {
-                                continuation.yield(buffer)
-                            }
-
-                            continuation.finish()
-                        } catch {
-                            continuation.finish(throwing: error)
-                        }
-                    }
-                }
-
-                return FetchResponse(body: .stream(stream), urlResponse: response)
-            } else {
-                let (data, response) = try await session.data(for: request)
-                return FetchResponse(body: .data(data), urlResponse: response)
-            }
-        }
+public func createAzureProvider(settings: AzureProviderSettings = .init()) throws -> AzureProvider {
+    if let apiKey = settings.apiKey, !apiKey.isEmpty, settings.tokenProvider != nil {
+        throw InvalidArgumentError(
+            argument: "apiKey/tokenProvider",
+            message: "Both apiKey and tokenProvider were provided. Please use only one authentication method."
+        )
     }
 
-    func createAzureAuthFetch(
-        apiKey: String?,
-        resourceName: String?,
-        baseURL: String?,
-        customFetch: FetchFunction?
-    ) -> FetchFunction {
-        let baseFetch = customFetch ?? defaultAzureFetchFunction()
-
-        return { request in
-            let requiresResourceName = {
-                guard let baseURL else { return true }
-                return baseURL.isEmpty
-            }()
-
-            if requiresResourceName {
-                _ = try loadSetting(
-                    settingValue: resourceName,
-                    environmentVariableName: "AZURE_RESOURCE_NAME",
-                    settingName: "resourceName",
-                    description: "Azure OpenAI resource name"
-                )
-            }
-
-            var modified = request
-            var headers = modified.allHTTPHeaderFields ?? [:]
-
-            let hasAPIKey = headers.keys.contains { $0.lowercased() == "api-key" }
-            if !hasAPIKey {
-                let resolved = try loadAPIKey(
-                    apiKey: apiKey,
-                    environmentVariableName: "AZURE_API_KEY",
-                    description: "Azure OpenAI"
-                )
-                headers["api-key"] = resolved
-                modified.allHTTPHeaderFields = headers
-            }
-
-            return try await baseFetch(modified)
-        }
-    }
-
-    let headersClosure: @Sendable () -> [String: String?] = {
-        var baseHeaders: [String: String?] = [:]
-
-        if let customHeaders = settings.headers {
-            for (key, value) in customHeaders {
-                baseHeaders[key] = value
-            }
-        }
-
-        let withUA = withUserAgentSuffix(baseHeaders, "ai-sdk/azure/\(AZURE_PROVIDER_VERSION)")
-        return withUA.mapValues { Optional($0) }
-    }
-
-    let apiVersion = settings.apiVersion ?? "v1"
-    let useDeploymentBasedUrls = settings.useDeploymentBasedUrls
-
-    let resolveBaseURLPrefix: @Sendable () -> String = {
-        if let base = settings.baseURL, !base.isEmpty {
-            return withoutTrailingSlash(base) ?? base
-        }
-
-        do {
-            let resourceName = try loadSetting(
-                settingValue: settings.resourceName,
-                environmentVariableName: "AZURE_RESOURCE_NAME",
-                settingName: "resourceName",
-                description: "Azure OpenAI resource name"
+    let endpoint = try Endpoint(baseURL: settings.baseURL)
+    let getHeaders: @Sendable (API) throws -> [String: String?] = { api in
+        var authHeaders: [String: String?] = [:]
+        if settings.tokenProvider == nil {
+            authHeaders[api == .speech ? "Ocp-Apim-Subscription-Key" : "api-key"] = try loadAPIKey(
+                apiKey: settings.apiKey,
+                environmentVariableName: "AZURE_API_KEY",
+                description: api.description
             )
-            return "https://\(resourceName).openai.azure.com/openai"
-        } catch {
-            // Missing resource name is validated at request-time in the auth fetch wrapper.
-            return "https://openai.azure.com/openai"
         }
+        let combined = combineHeaders(authHeaders, settings.headers?.mapValues { Optional($0) })
+        return withUserAgentSuffix(combined, "ai-sdk-azure/\(AZURE_PROVIDER_VERSION)").mapValues { Optional($0) }
     }
 
-    let urlBuilder: @Sendable (OpenAIConfig.URLOptions) -> String = { options in
-        let basePrefix = resolveBaseURLPrefix()
-        let basePath: String
-        if useDeploymentBasedUrls {
-            basePath = "\(basePrefix)/deployments/\(options.modelId)\(options.path)"
-        } else {
-            basePath = "\(basePrefix)/v1\(options.path)"
-        }
+    let headers: @Sendable () throws -> [String: String?] = { try getHeaders(.openai) }
 
-        if var components = URLComponents(string: basePath) {
-            var items = components.queryItems ?? []
-            items.removeAll { $0.name.caseInsensitiveCompare("api-version") == .orderedSame }
-            items.append(URLQueryItem(name: "api-version", value: apiVersion))
-            components.queryItems = items
-            if let urlString = components.string {
-                return urlString
+    let fetch: FetchFunction?
+    if let tokenProvider = settings.tokenProvider {
+        let baseFetch = settings.fetch ?? defaultFetchFunction()
+        fetch = { request in
+            var request = request
+            if request.value(forHTTPHeaderField: "Authorization") == nil {
+                request.setValue("Bearer \(try await tokenProvider())", forHTTPHeaderField: "Authorization")
             }
+            return try await baseFetch(request)
         }
-
-        let separator = basePath.contains("?") ? "&" : "?"
-        return "\(basePath)\(separator)api-version=\(apiVersion)"
+    } else {
+        fetch = settings.fetch
     }
 
-    let headers = headersClosure
-    let fetch = createAzureAuthFetch(
-        apiKey: settings.apiKey,
-        resourceName: settings.resourceName,
-        baseURL: settings.baseURL,
-        customFetch: settings.fetch
-    )
+    let getResourceName: @Sendable () throws -> String = {
+        let resourceName = try loadSetting(
+            settingValue: settings.resourceName,
+            environmentVariableName: "AZURE_RESOURCE_NAME",
+            settingName: "resourceName",
+            description: "Azure OpenAI resource name"
+        )
+        guard isValidHostnamePart(resourceName) else {
+            throw InvalidArgumentError(
+                argument: "resourceName",
+                message: "Invalid Azure resource name. Expected a single DNS label (letters, digits, and hyphens). Use `baseURL` for custom endpoints."
+            )
+        }
+        return resourceName
+    }
+
+    let urlBuilder: @Sendable (OpenAIConfig.URLOptions) throws -> String = { options in
+        let basePrefix: String
+        if let baseURL = settings.baseURL {
+            basePrefix = withoutTrailingSlash(baseURL) ?? baseURL
+        } else {
+            basePrefix = "https://\(try getResourceName()).openai.azure.com/openai"
+        }
+
+        let fullURL: String
+        if settings.useDeploymentBasedUrls {
+            fullURL = "\(basePrefix)/deployments/\(options.modelId)\(options.path)"
+        } else if !endpoint.isAzure || endpoint.isVersioned {
+            fullURL = basePrefix + options.path
+        } else {
+            fullURL = basePrefix + "/v1" + options.path
+        }
+
+        guard var url = URLComponents(string: fullURL), url.host != nil, url.scheme != nil else {
+            throw InvalidArgumentError(argument: "baseURL", message: "Invalid Azure request URL.")
+        }
+        url.host = url.host?.lowercased()
+        url.scheme = url.scheme?.lowercased()
+        if settings.useDeploymentBasedUrls || (endpoint.isAzure && !endpoint.isVersioned && !endpoint.isFoundry) {
+            url.percentEncodedQuery = url.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%20")
+            var items = url.queryItems ?? []
+            if let index = items.firstIndex(where: { $0.name == "api-version" }) {
+                items[index] = URLQueryItem(name: "api-version", value: settings.apiVersion ?? "v1")
+                items = items.enumerated().filter { $0.offset == index || $0.element.name != "api-version" }.map(\.element)
+            } else {
+                items.append(URLQueryItem(name: "api-version", value: settings.apiVersion ?? "v1"))
+            }
+            url.percentEncodedQuery = items.map {
+                Endpoint.encodeQuery($0.name) + "=" + Endpoint.encodeQuery($0.value ?? "")
+            }.joined(separator: "&")
+        }
+        guard let result = url.string else {
+            throw InvalidArgumentError(argument: "baseURL", message: "Invalid Azure request URL.")
+        }
+        return result
+    }
 
     let chatConfig = OpenAIConfig(
         provider: "azure.chat",
@@ -292,6 +268,7 @@ public func createAzureProvider(settings: AzureProviderSettings = .init()) -> Az
 
     let responsesConfig = OpenAIConfig(
         provider: "azure.responses",
+        explicitMessageItemType: endpoint.isFoundry,
         url: urlBuilder,
         headers: headers,
         fetch: fetch,
@@ -314,6 +291,7 @@ public func createAzureProvider(settings: AzureProviderSettings = .init()) -> Az
 
     let imageConfig = OpenAIConfig(
         provider: "azure.image",
+        imageInputCapabilities: .init(),
         url: urlBuilder,
         headers: headers,
         fetch: fetch
@@ -332,6 +310,19 @@ public func createAzureProvider(settings: AzureProviderSettings = .init()) -> Az
         headers: headers,
         fetch: fetch
     )
+
+    let deepseekConfig = DeepSeekChatConfig(
+        provider: "azure.deepseek",
+        headers: { try headers().compactMapValues { $0 } },
+        url: { try urlBuilder(.init(modelId: $0.modelId, path: $0.path)) },
+        fetch: fetch,
+        supportsPenaltySampling: true,
+        supportsThinking: false,
+        supportsStructuredOutputs: true
+    )
+    let deepseekFactory: @Sendable (DeepSeekChatModelId) -> DeepSeekChatLanguageModel = { modelId in
+        DeepSeekChatLanguageModel(modelId: modelId, config: deepseekConfig)
+    }
 
     let chatFactory: @Sendable (OpenAIChatModelId) -> OpenAIChatLanguageModel = { modelId in
         OpenAIChatLanguageModel(
@@ -361,29 +352,57 @@ public func createAzureProvider(settings: AzureProviderSettings = .init()) -> Az
         )
     }
 
-    let imageFactory: @Sendable (OpenAIImageModelId) -> OpenAIImageModel = { modelId in
-        OpenAIImageModel(
-            modelId: modelId,
-            config: imageConfig
-        )
+    let getMaiBaseURL: @Sendable () throws -> String = {
+        try withoutTrailingSlash(settings.maiBaseURL) ?? "https://\(getResourceName()).services.ai.azure.com/mai/v1"
+    }
+    let getSpeechBaseURL: @Sendable () throws -> String = {
+        try withoutTrailingSlash(settings.speechBaseURL) ?? "https://\(getResourceName()).cognitiveservices.azure.com"
+    }
+    let maiImageConfig = AzureMaiImageConfig(
+        url: { try getMaiBaseURL() + $0 },
+        headers: { try getHeaders(.mai) },
+        fetch: fetch
+    )
+    let imageFactory: @Sendable (String) -> AzureImageModel = { modelId in
+        AzureImageModel(modelId: modelId,
+            openai: OpenAIImageModel(modelId: .init(rawValue: modelId), config: imageConfig),
+            mai: AzureMaiImageModel(modelId: modelId, config: maiImageConfig))
     }
 
-    let transcriptionFactory: @Sendable (OpenAITranscriptionModelId) -> OpenAITranscriptionModel = { modelId in
-        OpenAITranscriptionModel(
-            modelId: modelId,
-            config: transcriptionConfig
-        )
+    let speechTranscriptionConfig = AzureSpeechTranscriptionConfig(
+        url: { try getSpeechBaseURL() + "/speechtotext/transcriptions:transcribe?api-version=2025-10-15" },
+        headers: { try getHeaders(.speech) }, fetch: fetch
+    )
+    let maiTranscriptionConfig = AzureMaiTranscriptionConfig(
+        url: { try getMaiBaseURL() + "/realtime?intent=transcription" },
+        headers: {
+            if let tokenProvider = settings.tokenProvider {
+                return combineHeaders(["authorization": "Bearer \(try await tokenProvider())"], try getHeaders(.mai))
+            }
+            return try getHeaders(.mai)
+        }, webSocket: settings.webSocket
+    )
+    let transcriptionFactory: @Sendable (String) -> AzureTranscriptionModel = { modelId in
+        AzureTranscriptionModel(modelId: modelId,
+            openai: OpenAITranscriptionModel(modelId: .init(rawValue: modelId), config: transcriptionConfig),
+            speech: AzureSpeechTranscriptionModel(modelId: modelId, config: speechTranscriptionConfig),
+            mai: AzureMaiTranscriptionModel(modelId: modelId, config: maiTranscriptionConfig))
     }
 
-    let speechFactory: @Sendable (OpenAISpeechModelId) -> OpenAISpeechModel = { modelId in
-        OpenAISpeechModel(
-            modelId: modelId,
-            config: speechConfig
-        )
+    let speechAPIConfig = AzureSpeechSpeechConfig(
+        url: { try getSpeechBaseURL() + "/tts/cognitiveservices/v1" },
+        headers: { try getHeaders(.speech) },
+        fetch: fetch
+    )
+    let speechFactory: @Sendable (String) -> AzureSpeechModel = { modelId in
+        AzureSpeechModel(modelId: modelId,
+            openai: OpenAISpeechModel(modelId: .init(rawValue: modelId), config: speechConfig),
+            speech: AzureSpeechSpeechModel(modelId: modelId, config: speechAPIConfig))
     }
 
     return AzureProvider(
         chatFactory: chatFactory,
+        deepseekFactory: deepseekFactory,
         responsesFactory: responsesFactory,
         completionFactory: completionFactory,
         embeddingFactory: embeddingFactory,
@@ -395,9 +414,49 @@ public func createAzureProvider(settings: AzureProviderSettings = .init()) -> Az
 }
 
 /// Alias to mirror TypeScript naming (`createAzure`).
-public func createAzure(settings: AzureProviderSettings = .init()) -> AzureProvider {
-    createAzureProvider(settings: settings)
+public func createAzure(settings: AzureProviderSettings = .init()) throws -> AzureProvider {
+    try createAzureProvider(settings: settings)
 }
 
 /// Default Azure provider instance (`export const azure = createAzure()`).
-public let azure: AzureProvider = createAzureProvider()
+public let azure: AzureProvider = try! createAzureProvider()
+
+private enum API: Sendable {
+    case openai, speech, mai
+
+    var description: String {
+        switch self {
+        case .openai: "Azure OpenAI"
+        case .speech: "Azure Speech"
+        case .mai: "Azure MAI"
+        }
+    }
+}
+
+private struct Endpoint: Sendable {
+    let isAzure: Bool
+    let isFoundry: Bool
+    let isVersioned: Bool
+
+    init(baseURL: String?) throws {
+        guard let baseURL else {
+            isAzure = true
+            isFoundry = false
+            isVersioned = false
+            return
+        }
+        guard let url = URLComponents(string: baseURL), let host = url.host?.lowercased(), !host.isEmpty, url.scheme != nil else {
+            throw InvalidArgumentError(argument: "baseURL", message: "Invalid Azure base URL.")
+        }
+        isAzure = [".openai.azure.com", ".services.ai.azure.com", ".cognitiveservices.azure.com"].contains { host.hasSuffix($0) }
+        var path = url.path
+        while path.hasSuffix("/") { path.removeLast() }
+        isFoundry = host.hasSuffix(".services.ai.azure.com") && path.hasPrefix("/api/projects/")
+        isVersioned = isAzure && path.lowercased().hasSuffix("/openai/v1")
+    }
+
+    static func encodeQuery(_ value: String) -> String {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789*-._")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed)!.replacingOccurrences(of: "%20", with: "+")
+    }
+}

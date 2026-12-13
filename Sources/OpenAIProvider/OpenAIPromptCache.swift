@@ -2,17 +2,17 @@ import Foundation
 import AISDKProvider
 import AISDKProviderUtils
 
-public enum OpenAIPromptCacheMode: String, Sendable, Equatable {
+public enum OpenAIPromptCacheMode: String, Sendable, Equatable, Encodable {
     case implicit
     case explicit
 }
 
-public enum OpenAIPromptCacheTTL: String, Sendable, Equatable {
+public enum OpenAIPromptCacheTTL: String, Sendable, Equatable, Encodable {
     case thirtyMinutes = "30m"
     case twelveHours = "12h"
 }
 
-public struct OpenAIPromptCacheOptions: Sendable, Equatable {
+public struct OpenAIPromptCacheOptions: Sendable, Equatable, Encodable {
     public var mode: OpenAIPromptCacheMode?
     public var ttl: OpenAIPromptCacheTTL?
     public var prewarm: Bool?
@@ -49,9 +49,7 @@ func parseOpenAIPromptCacheOptions(
     vendor: String = "openai",
     supportsResponsesControls: Bool = false
 ) throws -> OpenAIPromptCacheOptions? {
-    guard let value, value != .null else {
-        return nil
-    }
+    guard let value else { return nil }
     guard case .object(let object) = value else {
         throw TypeValidationError.wrap(
             value: value,
@@ -106,12 +104,9 @@ func parseOpenAIPromptCacheOptions(
 }
 
 func openAIPromptCacheBreakpoint(
-    from providerOptions: SharedV3ProviderOptions?,
+    from providerOptions: SharedV4ProviderOptions?,
     providerOptionsName: String = "openai"
 ) -> JSONValue? {
-    guard case .object(let breakpoint)? = providerOptions?[providerOptionsName]?["promptCacheBreakpoint"],
-          breakpoint["mode"] == .string("explicit") else {
-        return nil
-    }
-    return .object(breakpoint)
+    guard let value = providerOptions?[providerOptionsName]?["promptCacheBreakpoint"], value != .null else { return nil }
+    return value
 }

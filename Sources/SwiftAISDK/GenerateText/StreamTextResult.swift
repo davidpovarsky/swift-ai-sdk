@@ -84,11 +84,17 @@ public protocol StreamTextResult: Sendable {
     /// Stream of all events (text, reasoning, tool calls/results, etc.).
     var fullStream: AsyncThrowingStream<TextStreamPart, Error> { get }
 
-    /// Stream of partial structured outputs.
-    var experimentalPartialOutputStream: AsyncThrowingStream<PartialOutput, Error> { get }
+    /// Stream of partial outputs.
+    var partialOutputStream: AsyncThrowingStream<PartialOutput, Error> { get }
 
-    /// Parsed structured output when `experimentalOutput` is configured.
-    var experimentalOutput: Output { get async throws }
+    /// The parsed output of the final step.
+    var output: Output { get async throws }
+
+    /// The final step.
+    var finalStep: StepResult { get async throws }
+
+    /// The response messages of all steps, after the messages of initial tool approvals.
+    var responseMessages: [ResponseMessage] { get async throws }
 
     /**
      Consume the underlying stream without processing individual parts.
@@ -117,7 +123,7 @@ public protocol StreamTextResult: Sendable {
     func pipeUIMessageStreamToResponse<Message: UIMessageConvertible>(
         _ response: any StreamTextResponseWriter,
         options: StreamTextUIResponseOptions<Message>?
-    )
+    ) async throws
 
     /**
      Pipe the text stream to a response writer (e.g. HTTP response).
@@ -139,7 +145,7 @@ public protocol StreamTextResult: Sendable {
      */
     func toUIMessageStreamResponse<Message: UIMessageConvertible>(
         options: StreamTextUIResponseOptions<Message>?
-    ) -> UIMessageStreamResponse<Message>
+    ) throws -> UIMessageStreamResponse<Message>
 
     /**
      Convert the stream to a plain text response object.
@@ -155,23 +161,6 @@ public protocol StreamTextResult: Sendable {
     func toSSEStream(includeUsage: Bool) -> AsyncThrowingStream<String, Error>
 }
 
-public extension StreamTextResult {
-    /**
-     Parsed structured output when `experimentalOutput` is configured, if specified.
-
-     - Returns: The parsed structured output when available; otherwise `nil`.
-     - Throws: Any error thrown by `experimentalOutput` other than `NoOutputSpecifiedError`.
-     */
-    var experimentalOutputIfSpecified: Output? {
-        get async throws {
-            do {
-                return try await experimentalOutput
-            } catch is NoOutputSpecifiedError {
-                return nil
-            }
-        }
-    }
-}
 
 /**
 Options for consuming a stream result.
@@ -194,7 +183,8 @@ public typealias UIMessageStreamChunk<Message: UIMessageConvertible> = InferUIMe
 public struct UIMessageStreamOptions<Message: UIMessageConvertible>: Sendable {
     public var originalMessages: [Message]?
     public var generateMessageId: (@Sendable () -> String)?
-    public var onFinish: UIMessageStreamOnFinishCallback<Message>?
+    public var onEnd: UIMessageStreamOnEndCallback<Message>?
+    public var onStepEnd: UIMessageStreamOnStepEndCallback<Message>?
     public var messageMetadata: (@Sendable (TextStreamPart) -> JSONValue?)?
     public var sendReasoning: Bool
     public var sendSources: Bool
@@ -205,17 +195,19 @@ public struct UIMessageStreamOptions<Message: UIMessageConvertible>: Sendable {
     public init(
         originalMessages: [Message]? = nil,
         generateMessageId: (@Sendable () -> String)? = nil,
-        onFinish: UIMessageStreamOnFinishCallback<Message>? = nil,
         messageMetadata: (@Sendable (TextStreamPart) -> JSONValue?)? = nil,
         sendReasoning: Bool = true,
         sendSources: Bool = false,
         sendFinish: Bool = true,
         sendStart: Bool = true,
-        onError: (@Sendable (Error) -> String)? = nil
+        onError: (@Sendable (Error) -> String)? = nil,
+        onEnd: UIMessageStreamOnEndCallback<Message>? = nil,
+        onStepEnd: UIMessageStreamOnStepEndCallback<Message>? = nil
     ) {
         self.originalMessages = originalMessages
         self.generateMessageId = generateMessageId
-        self.onFinish = onFinish
+        self.onEnd = onEnd
+        self.onStepEnd = onStepEnd
         self.messageMetadata = messageMetadata
         self.sendReasoning = sendReasoning
         self.sendSources = sendSources
@@ -234,17 +226,20 @@ public struct UIMessageStreamResponseInit: Sendable {
     public var status: Int?
     public var statusText: String?
     public var consumeSSEStream: UIMessageStreamConsumer?
+    public var keepAliveMs: Double?
 
     public init(
         headers: [String: String]? = nil,
         status: Int? = nil,
         statusText: String? = nil,
-        consumeSSEStream: UIMessageStreamConsumer? = nil
+        consumeSSEStream: UIMessageStreamConsumer? = nil,
+        keepAliveMs: Double? = nil
     ) {
         self.headers = headers
         self.status = status
         self.statusText = statusText
         self.consumeSSEStream = consumeSSEStream
+        self.keepAliveMs = keepAliveMs
     }
 }
 
@@ -276,8 +271,14 @@ public protocol StreamTextResponseWriter: AnyObject, Sendable {
         headers: [String: String]
     )
 
-    /// Writes a single UTF-8 encoded chunk to the underlying response.
-    func write(_ data: Data)
+    /// Whether the connection has closed before the response finished.
+    var isClosed: Bool { get }
+
+    /// Observes premature closure and returns a thread-safe listener removal operation.
+    func onClose(_ handler: @escaping @Sendable () -> Void) -> @Sendable () -> Void
+
+    /// Writes and flushes a UTF-8 chunk, awaiting drain and respecting task cancellation.
+    func write(_ data: Data) async throws
 
     /// Finishes the response after all chunks have been written.
     func end()

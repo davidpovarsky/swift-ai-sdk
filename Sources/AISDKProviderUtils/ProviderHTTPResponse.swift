@@ -30,18 +30,37 @@ public enum ProviderHTTPResponseBody: Sendable {
 
     /// Collects the body into a single `Data` object.
     public func collectData() async throws -> Data {
+        if Task.isCancelled {
+            if case .stream(let stream) = self { await cancelStream(stream) }
+            throw CancellationError()
+        }
+        let result: Data
         switch self {
         case .none:
-            return Data()
+            result = Data()
         case .data(let data):
-            return data
+            result = data
         case .stream(let stream):
             var buffer = Data()
             for try await chunk in stream {
                 buffer.append(chunk)
             }
-            return buffer
+            result = buffer
         }
+        try Task.checkCancellation()
+        return result
+    }
+
+    public func collectText() async throws -> String {
+        try await collectData().utf8String()
+    }
+}
+
+extension Data {
+    // Response text strips one initial BOM and replaces malformed UTF-8 bytes.
+    func utf8String() -> String {
+        let bytes = starts(with: [0xef, 0xbb, 0xbf]) ? dropFirst(3) : self
+        return String(decoding: bytes, as: UTF8.self)
     }
 }
 

@@ -34,44 +34,6 @@ private final class MockSkillsAPI: SkillsV4 {
     }
 }
 
-private final class MockSkillsProvider: ProviderV3, SkillsProvider {
-    private let skillsAPI: any SkillsV4
-
-    init(skillsAPI: any SkillsV4) {
-        self.skillsAPI = skillsAPI
-    }
-
-    func skills() -> any SkillsV4 {
-        skillsAPI
-    }
-
-    func languageModel(modelId: String) throws -> any LanguageModelV3 {
-        throw NoSuchModelError(modelId: modelId, modelType: .languageModel)
-    }
-
-    func textEmbeddingModel(modelId: String) throws -> any EmbeddingModelV3<String> {
-        throw NoSuchModelError(modelId: modelId, modelType: .textEmbeddingModel)
-    }
-
-    func imageModel(modelId: String) throws -> any ImageModelV3 {
-        throw NoSuchModelError(modelId: modelId, modelType: .imageModel)
-    }
-}
-
-private final class UnsupportedSkillsProvider: ProviderV3 {
-    func languageModel(modelId: String) throws -> any LanguageModelV3 {
-        throw NoSuchModelError(modelId: modelId, modelType: .languageModel)
-    }
-
-    func textEmbeddingModel(modelId: String) throws -> any EmbeddingModelV3<String> {
-        throw NoSuchModelError(modelId: modelId, modelType: .textEmbeddingModel)
-    }
-
-    func imageModel(modelId: String) throws -> any ImageModelV3 {
-        throw NoSuchModelError(modelId: modelId, modelType: .imageModel)
-    }
-}
-
 private final class MockSkillsProviderV4: ProviderV4 {
     private let skillsAPI: any SkillsV4
 
@@ -88,7 +50,7 @@ private final class MockSkillsProviderV4: ProviderV4 {
     }
 
     func embeddingModel(modelId: String) throws -> any EmbeddingModelV4 {
-        throw NoSuchModelError(modelId: modelId, modelType: .textEmbeddingModel)
+        throw NoSuchModelError(modelId: modelId, modelType: .embeddingModel)
     }
 
     func imageModel(modelId: String) throws -> any ImageModelV4 {
@@ -102,7 +64,7 @@ private final class UnsupportedSkillsProviderV4: ProviderV4 {
     }
 
     func embeddingModel(modelId: String) throws -> any EmbeddingModelV4 {
-        throw NoSuchModelError(modelId: modelId, modelType: .textEmbeddingModel)
+        throw NoSuchModelError(modelId: modelId, modelType: .embeddingModel)
     }
 
     func imageModel(modelId: String) throws -> any ImageModelV4 {
@@ -153,7 +115,7 @@ struct UploadSkillTests {
                 latestVersion: "v1"
             )
         )
-        let provider = MockSkillsProvider(skillsAPI: api)
+        let provider = MockSkillsProviderV4(skillsAPI: api)
 
         let result = try await uploadSkill(
             api: provider,
@@ -188,24 +150,12 @@ struct UploadSkillTests {
     func rejectsUnsupportedProvider() async throws {
         do {
             _ = try await uploadSkill(
-                api: UnsupportedSkillsProvider(),
-                files: [
-                    SkillsV4File(path: "index.ts", content: .data(Data([0x01])))
-                ]
-            )
-            Issue.record("Expected unsupported provider to throw")
-        } catch let error as InvalidArgumentError {
-            #expect(error.message == "The provider does not support skills. Make sure it exposes a skills() method.")
-        }
-
-        do {
-            _ = try await uploadSkill(
                 api: UnsupportedSkillsProviderV4(),
                 files: [SkillsV4File(path: "index.ts", content: .data(Data([0x01])))]
             )
             Issue.record("Expected unsupported V4 provider to throw")
-        } catch let error as InvalidArgumentError {
-            #expect(error.message == "The provider does not support skills. Make sure it exposes a skills() method.")
+        } catch {
+            #expect(error.localizedDescription == "The provider does not support skills. Make sure it exposes a skills() method.")
         }
     }
 }

@@ -137,15 +137,16 @@ public func jsonValue(from value: Any) throws -> JSONValue {
     if let number = value as? NSNumber {
         // Detect actual JSON booleans using CFBoolean type check
         // JSONSerialization returns __NSCFBoolean for true/false, __NSCFNumber for numbers
-#if canImport(CoreFoundation)
         if CFGetTypeID(number as CFTypeRef) == CFBooleanGetTypeID() {
             return .bool(number.boolValue)
         }
-#else
-        if String(cString: number.objCType) == "c" {
-            return .bool(number.boolValue)
+        if let decimal = number as? NSDecimalNumber {
+            // Decimal.doubleValue can round twice; parse its decimal text once.
+            guard let value = Double(decimal.stringValue) else {
+                throw JSONParseError(text: decimal.stringValue, cause: SchemaJSONSerializationError(value: decimal))
+            }
+            return .number(value)
         }
-#endif
         return .number(number.doubleValue)
     }
 

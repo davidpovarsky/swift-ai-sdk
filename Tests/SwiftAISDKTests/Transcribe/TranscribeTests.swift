@@ -49,13 +49,13 @@ private func makeMockResponse(
     modelId: String = "test-model-id",
     headers: [String: String]? = nil,
     providerMetadata: [String: [String: JSONValue]]? = nil
-) -> TranscriptionModelV3Result {
+) -> TranscriptionModelV4Result {
     let responseHeaders = headers ?? [:]
 
-    return TranscriptionModelV3Result(
+    return TranscriptionModelV4Result(
         text: text,
         segments: segments.map {
-            TranscriptionModelV3Result.Segment(
+            TranscriptionModelV4Result.Segment(
                 text: $0.text,
                 startSecond: $0.startSecond,
                 endSecond: $0.endSecond
@@ -63,9 +63,9 @@ private func makeMockResponse(
         },
         language: language,
         durationInSeconds: durationInSeconds,
-        warnings: warnings.map(convertTranscriptionWarningToV3),
+        warnings: warnings.map(convertTranscriptionWarningToV4),
         request: nil,
-        response: TranscriptionModelV3Result.ResponseInfo(
+        response: TranscriptionModelV4Result.ResponseInfo(
             timestamp: timestamp,
             modelId: modelId,
             headers: responseHeaders,
@@ -105,7 +105,7 @@ private func makeMockResponseV4(
     )
 }
 
-private func convertTranscriptionWarningToV3(_ warning: TranscriptionWarning) -> SharedV3Warning {
+private func convertTranscriptionWarningToV4(_ warning: TranscriptionWarning) -> SharedV4Warning {
     switch warning {
     case let .unsupported(feature, details):
         return .unsupported(feature: feature, details: details)
@@ -128,9 +128,9 @@ struct TranscribeTests {
             return false
         }
 
-        let capturedOptions = ValueBox<TranscriptionModelV3CallOptions?>(nil)
+        let capturedOptions = ValueBox<TranscriptionModelV4CallOptions?>(nil)
 
-        let model = MockTranscriptionModelV3 { options in
+        let model = MockTranscriptionModelV4 { options in
             capturedOptions.value = options
             return makeMockResponse()
         }
@@ -233,7 +233,7 @@ struct TranscribeTests {
         let url = URL(string: "https://example.com/audio.wav")!
         let downloadCalled = ValueBox(false)
         let abortCalled = ValueBox(false)
-        let capturedOptions = ValueBox<TranscriptionModelV3CallOptions?>(nil)
+        let capturedOptions = ValueBox<TranscriptionModelV4CallOptions?>(nil)
 
         let abortSignal: @Sendable () -> Bool = {
             abortCalled.value = true
@@ -247,7 +247,7 @@ struct TranscribeTests {
             return DownloadResult(data: audioData, mediaType: "audio/wav")
         }
 
-        let model = MockTranscriptionModelV3 { options in
+        let model = MockTranscriptionModelV4 { options in
             capturedOptions.value = options
             return makeMockResponse()
         }
@@ -277,7 +277,7 @@ struct TranscribeTests {
 
     @Test("should resolve string transcription model IDs through V4 global provider")
     func shouldResolveStringTranscriptionModelThroughV4GlobalProvider() async throws {
-        let provider = customProviderV4(
+        let provider = customProvider(
             transcriptionModels: [
                 "transcription-model": MockTranscriptionModelV4(
                     provider: "v4-provider",
@@ -289,9 +289,9 @@ struct TranscribeTests {
             ]
         )
 
-        let result = try await withGlobalProviderV4(provider, operation: {
+        let result = try await withGlobalProvider(provider, operation: {
             try await transcribe(
-                model: .string("transcription-model"),
+                model: "transcription-model",
                 audio: .data(audioData)
             )
         })
@@ -312,7 +312,7 @@ struct TranscribeTests {
             ]
         ]
 
-        let model = MockTranscriptionModelV3 { _ in
+        let model = MockTranscriptionModelV4 { _ in
             makeMockResponse(
                 warnings: warnings,
                 providerMetadata: providerMetadata
@@ -344,7 +344,7 @@ struct TranscribeTests {
                 recordedWarnings.value.append(warnings)
             }
 
-            let model = MockTranscriptionModelV3 { _ in
+            let model = MockTranscriptionModelV4 { _ in
                 makeMockResponse(warnings: expectedWarnings)
             }
 
@@ -370,7 +370,7 @@ struct TranscribeTests {
                 recordedWarnings.value.append(warnings)
             }
 
-            let model = MockTranscriptionModelV3 { _ in
+            let model = MockTranscriptionModelV4 { _ in
                 makeMockResponse(warnings: [])
             }
 
@@ -386,7 +386,7 @@ struct TranscribeTests {
 
     @Test("should return the transcript")
     func shouldReturnTranscript() async throws {
-        let model = MockTranscriptionModelV3 { _ in
+        let model = MockTranscriptionModelV4 { _ in
             makeMockResponse()
         }
 
@@ -411,77 +411,39 @@ struct TranscribeTests {
         #expect(response.headers == [:])
     }
 
-    @Test("should throw NoTranscriptGeneratedError when no transcript is returned")
-    func shouldThrowWhenNoTranscriptReturned() async throws {
-        let model = MockTranscriptionModelV3 { _ in
-            makeMockResponse(
-                text: "",
-                segments: [],
-                language: sampleLanguage,
-                durationInSeconds: 0,
-                timestamp: testDate
-            )
+    @Test("ADTS audio is detected at the transcription request boundary")
+    func adtsAudioDetection() async throws {
+        let captured = ValueBox<TranscriptionModelV4CallOptions?>(nil)
+        let model = MockTranscriptionModelV4 { options in
+            captured.value = options
+            return makeMockResponse()
         }
-
-        do {
-            _ = try await transcribe(
-                model: model,
-                audio: .data(audioData)
-            )
-            Issue.record("Expected NoTranscriptGeneratedError to be thrown")
-        } catch let error as NoTranscriptGeneratedError {
-            #expect(error.name == "AI_NoTranscriptGeneratedError")
-            #expect(error.message == "No transcript generated.")
-            #expect(error.responses.count == 1)
-            let response = error.responses[0]
-            #expect(response.timestamp == testDate)
-            #expect(!response.modelId.isEmpty)
-        } catch {
-            Issue.record("Unexpected error: \(error)")
-        }
+        _ = try await transcribe(model: model, audio: .data(Data([0xFF, 0xF1, 0x50, 0x80])))
+        #expect(captured.value?.mediaType == "audio/aac")
     }
 
-    @Test("should include response headers in error when no transcript generated")
-    func shouldIncludeHeadersInError() async throws {
-        let expectedUserAgent = "ai/\(SwiftAISDK.VERSION)"
-        let responseHeaders: [String: String] = [
-            "custom-response-header": "response-header-value",
-            "user-agent": expectedUserAgent
-        ]
-
-        let model = MockTranscriptionModelV3 { _ in
+    @Test("silent audio returns an empty transcript and response metadata")
+    func silentAudioReturnsEmptyTranscript() async throws {
+        let model = MockTranscriptionModelV4 { _ in
             makeMockResponse(
-                text: "",
-                segments: [],
-                language: sampleLanguage,
-                durationInSeconds: 0,
-                warnings: [],
-                timestamp: testDate,
-                headers: responseHeaders
+                text: "", segments: [], language: sampleLanguage,
+                durationInSeconds: 0, timestamp: testDate,
+                headers: ["x-request-id": "silent-audio"]
             )
         }
-
-        do {
-            _ = try await transcribe(
-                model: model,
-                audio: .data(audioData)
-            )
-            Issue.record("Expected NoTranscriptGeneratedError to be thrown")
-        } catch let error as NoTranscriptGeneratedError {
-            #expect(error.responses.count == 1)
-            let response = error.responses[0]
-            #expect(response.headers?["custom-response-header"] == "response-header-value")
-            #expect(response.headers?["user-agent"] == expectedUserAgent)
-        } catch {
-            Issue.record("Unexpected error: \(error)")
-        }
+        let result = try await transcribe(model: model, audio: .data(audioData))
+        #expect(result.text.isEmpty)
+        #expect(result.segments.isEmpty)
+        #expect(result.durationInSeconds == 0)
+        #expect(result.responses.first?.timestamp == testDate)
+        #expect(result.responses.first?.headers?["x-request-id"] == "silent-audio")
     }
 
     @Test("should return response metadata")
     func shouldReturnResponseMetadata() async throws {
         let testHeaders: [String: String] = ["x-test": "value"]
 
-        let model = MockTranscriptionModelV3 { _ in
+        let model = MockTranscriptionModelV4 { _ in
             makeMockResponse(
                 timestamp: testDate,
                 modelId: "test-model",
@@ -502,23 +464,23 @@ struct TranscribeTests {
     }
 }
 
-private final class MockTranscriptionModelV3: TranscriptionModelV3, @unchecked Sendable {
+private final class MockTranscriptionModelV4: TranscriptionModelV4, @unchecked Sendable {
     let provider: String
     let modelId: String
 
-    private let generate: @Sendable (TranscriptionModelV3CallOptions) async throws -> TranscriptionModelV3Result
+    private let generate: @Sendable (TranscriptionModelV4CallOptions) async throws -> TranscriptionModelV4Result
 
     init(
         provider: String = "mock-provider",
         modelId: String = "mock-model-id",
-        doGenerate: @escaping @Sendable (TranscriptionModelV3CallOptions) async throws -> TranscriptionModelV3Result
+        doGenerate: @escaping @Sendable (TranscriptionModelV4CallOptions) async throws -> TranscriptionModelV4Result
     ) {
         self.provider = provider
         self.modelId = modelId
         self.generate = doGenerate
     }
 
-    func doGenerate(options: TranscriptionModelV3CallOptions) async throws -> TranscriptionModelV3Result {
+    func doGenerate(options: TranscriptionModelV4CallOptions) async throws -> TranscriptionModelV4Result {
         try await generate(options)
     }
 }

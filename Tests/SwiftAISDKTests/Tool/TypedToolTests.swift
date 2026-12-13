@@ -24,7 +24,7 @@ struct TypedToolTests {
             return
         }
 
-        let options = ToolCallOptions(toolCallId: "weather", messages: [])
+        let options = ToolExecutionOptions(toolCallId: "weather", messages: [])
         let report = try await execute(WeatherQuery(location: "Paris"), options).resolve()
 
         #expect(report == WeatherReport(location: "Paris", condition: "Sunny"))
@@ -66,7 +66,7 @@ struct TypedToolTests {
             return
         }
 
-        let options = ToolCallOptions(toolCallId: "stream", messages: [])
+        let options = ToolExecutionOptions(toolCallId: "stream", messages: [])
         let result = try await execute(WeatherQuery(location: "Anywhere"), options)
         var decodedReports: [WeatherReport] = []
 
@@ -106,7 +106,7 @@ struct TypedToolTests {
             return
         }
 
-        let options = ToolCallOptions(toolCallId: "cmd", messages: [])
+        let options = ToolExecutionOptions(toolCallId: "cmd", messages: [])
         let result = try await execute(["action": .string("jump")], options).resolve()
 
         guard case let .object(payload) = result,
@@ -128,50 +128,139 @@ struct TypedToolTests {
         #expect(type == "string")
     }
 
-    @Test("toModelOutput falls back to raw JSON when decoding fails")
-    func toModelOutputDecodingFailureFallsBack() async throws {
-        struct Output: Codable, Equatable, Sendable { let value: String }
-
-        let typedTool = tool(
-            description: "Fallback",
-            inputSchema: WeatherQuery.self,
-            outputSchema: FlexibleSchema.auto(Output.self),
-            execute: { (_: WeatherQuery, _) async throws -> Output in
-                Output(value: "ok")
-            },
-            toModelOutput: { output in
-                .text(value: output.value)
-            }
-        )
-
-        guard let toModelOutput = typedTool.tool.toModelOutput else {
-            Issue.record("Expected tool.toModelOutput to be set")
-            return
-        }
-
-        let raw: JSONValue = .string("not-an-object")
-        let converted = toModelOutput(raw)
-
-        #expect(converted == .json(value: raw))
-
-        let dynamic = dynamicTool(
-            description: "DynamicFallback",
-            inputSchema: WeatherQuery.self,
-            outputSchema: FlexibleSchema.auto(Output.self),
-            execute: { (_: WeatherQuery, _) async throws -> ToolExecutionResult<Output> in
-                .value(Output(value: "ok"))
-            },
-            toModelOutput: { output in
-                .text(value: output.value)
-            }
-        )
-
-        guard let dynamicToModelOutput = dynamic.toModelOutput else {
-            Issue.record("Expected dynamicTool.toModelOutput to be set")
-            return
-        }
-
-        let dynamicConverted = dynamicToModelOutput(raw)
-        #expect(dynamicConverted == .json(value: raw))
+    private func toolCallModel(input: String, toolName: String = "weather") -> MockLanguageModelV4 {
+        let usage = LanguageModelV4Usage(inputTokens: .init(total: 1), outputTokens: .init(total: 1))
+        return MockLanguageModelV4(doGenerate: .array([
+            LanguageModelV4GenerateResult(
+                content: [.toolCall(LanguageModelV4ToolCall(toolCallId: "call-1", toolName: toolName, input: input))],
+                finishReason: LanguageModelV4FinishReason(unified: .toolCalls),
+                usage: usage
+            ),
+            LanguageModelV4GenerateResult(
+                content: [.text(LanguageModelV4Text(text: "done"))],
+                finishReason: LanguageModelV4FinishReason(unified: .stop),
+                usage: usage
+            )
+        ]))
     }
+
+    @Test("a typed tool returning a scalar produces that scalar as its result")
+    func scalarOutputThroughGenerateText() async throws {
+        let model = toolCallModel(input: #"{"location":"Paris"}"#)
+        let weather = tool(inputSchema: WeatherQuery.self, execute: { (query: WeatherQuery, _) async throws -> String in
+            "Sunny in \(query.location)"
+        })
+
+        let result = try await generateText(
+            model: model,
+            tools: ["weather": weather.tool],
+            prompt: "weather?",
+            stopWhen: [isStepCount(2)]
+        )
+
+        #expect(result.steps.first?.toolResults.map(\.output) == [.string("Sunny in Paris")])
+        let secondPrompt = model.doGenerateCalls.last?.prompt ?? []
+        let toolOutputs = secondPrompt.flatMap { message -> [LanguageModelV4ToolResultOutput] in
+            guard case .tool(let content, _) = message else { return [] }
+            return content.compactMap { part in
+                if case .toolResult(let result) = part { return result.output }
+                return nil
+            }
+        }
+        #expect(toolOutputs == [.text(value: "Sunny in Paris")])
+    }
+
+    @Test("an input the typed schema rejects goes to tool-call repair")
+    func invalidTypedInputIsRepaired() async throws {
+        let model = toolCallModel(input: #"{"city":"Paris"}"#)
+        let executed = LockedInputs()
+        let weather = tool(inputSchema: WeatherQuery.self, execute: { (query: WeatherQuery, _) async throws -> String in
+            executed.append(query.location)
+            return "Sunny"
+        })
+
+        let result = try await generateText(
+            model: model,
+            tools: ["weather": weather.tool],
+            prompt: "weather?",
+            stopWhen: [isStepCount(2)],
+            repairToolCall: { options in
+                LanguageModelV4ToolCall(
+                    toolCallId: options.toolCall.toolCallId,
+                    toolName: options.toolCall.toolName,
+                    input: #"{"location":"Paris"}"#
+                )
+            }
+        )
+
+        #expect(result.steps.first?.toolCalls.first?.invalid != true)
+        #expect(executed.values == ["Paris"])
+    }
+
+    @Test("callbacks, the recorded call and execute see the input the typed schema produced")
+    func transformedInputIsShared() async throws {
+        let trimmed = FlexibleSchema<WeatherQuery>(Schema(
+            jsonSchemaResolver: { ["type": "object", "properties": ["location": ["type": "string"]]] },
+            validator: { value in
+                guard let object = value as? [String: Any], let location = object["location"] as? String else {
+                    return .failure(error: TypeValidationError.wrap(value: value, cause: CancellationError()))
+                }
+                return .success(value: WeatherQuery(location: location.trimmingCharacters(in: .whitespaces)))
+            }
+        ))
+        let model = toolCallModel(input: #"{"location":"  Paris  "}"#)
+        let seen = LockedInputs()
+        let weather = tool(
+            inputSchema: trimmed,
+            onInputAvailable: { options in seen.append("callback:\(options.input)") },
+            execute: { (query: WeatherQuery, _) async throws -> String in
+                seen.append("execute:\(query.location)")
+                return "Sunny"
+            }
+        )
+
+        let result = try await generateText(
+            model: model,
+            tools: ["weather": weather.tool],
+            prompt: "weather?",
+            stopWhen: [isStepCount(2)]
+        )
+
+        let expectedInput: JSONValue = ["location": "Paris"]
+        #expect(result.steps.first?.toolCalls.first?.input == expectedInput)
+        #expect(seen.values == ["callback:\(expectedInput)", "execute:Paris"])
+    }
+
+    @Test("toModelOutput receives the tool call id with typed input and output")
+    func toModelOutputReceivesTypedCall() async throws {
+        let weatherTool = tool(
+            inputSchema: WeatherQuery.self,
+            outputSchema: FlexibleSchema.auto(WeatherReport.self),
+            execute: { (query: WeatherQuery, _) async throws -> WeatherReport in
+                WeatherReport(location: query.location, condition: "Sunny")
+            },
+            toModelOutput: { options in
+                .text(value: "\(options.toolCallId):\(options.input.location):\(options.output.condition)")
+            }
+        )
+
+        let modelOutput = try await createToolModelOutput(
+            toolCallId: "call-1",
+            input: ["location": .string("Paris")],
+            output: JSONValue.object(["location": .string("Paris"), "condition": .string("Sunny")]),
+            tool: weatherTool.tool,
+            errorMode: .none
+        )
+
+        #expect(modelOutput == .text(value: "call-1:Paris:Sunny"))
+    }
+}
+
+private final class LockedInputs: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String] = []
+
+    var values: [String] { lock.withLock { stored } }
+
+    func append(_ value: String) { lock.withLock { stored.append(value) } }
 }

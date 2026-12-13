@@ -2,18 +2,17 @@ import Foundation
 import AISDKProvider
 import AISDKProviderUtils
 
-private let openAIHTTPSURLRegex: NSRegularExpression = {
-    // Safe to use try! for a static, well-formed pattern
-    try! NSRegularExpression(pattern: "^https?://.*$", options: [.caseInsensitive])
-}()
+private let httpURLRegex = try! NSRegularExpression(pattern: #"^https?://[^\n\r\u2028\u2029]*\z"#)
 
-public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
-    public let specificationVersion: String = "v3"
+public final class OpenAIResponsesLanguageModel: LanguageModelV4, @unchecked Sendable {
+    public let specificationVersion: String = "v4"
     private let modelIdentifier: OpenAIResponsesModelId
     private let config: OpenAIConfig
     private let providerOptionsName: String
     private static let providerToolNames: [String: String] = [
         "openai.code_interpreter": "code_interpreter",
+        "openai.computer": "computer",
+        "openai.programmatic_tool_calling": "programmatic_tool_calling",
         "openai.file_search": "file_search",
         "openai.image_generation": "image_generation",
         "openai.local_shell": "local_shell",
@@ -28,7 +27,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
     public init(modelId: OpenAIResponsesModelId, config: OpenAIConfig) {
         self.modelIdentifier = modelId
         self.config = config
-        self.providerOptionsName = config.provider.contains("azure") ? "azure" : "openai"
+        self.providerOptionsName = (config.provider as NSString).range(of: "azure", options: .literal).location != NSNotFound ? "azure" : "openai"
     }
 
     public var provider: String { config.provider }
@@ -37,34 +36,16 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
     public var supportedUrls: [String: [NSRegularExpression]] {
         get async throws {
             [
-                "image/*": [openAIHTTPSURLRegex],
-                "application/pdf": [openAIHTTPSURLRegex]
+                "image/*": [httpURLRegex],
+                "application/pdf": [httpURLRegex]
             ]
         }
     }
 
-    public func asV4() -> OpenAIResponsesLanguageModelV4 {
-        OpenAIResponsesLanguageModelV4(modelId: modelIdentifier, config: config)
-    }
+    public func doGenerate(options: LanguageModelV4CallOptions) async throws -> LanguageModelV4GenerateResult {
+        let prepared = try await prepareRequest(options: options)
 
-    public func doGenerate(options: LanguageModelV3CallOptions) async throws -> LanguageModelV3GenerateResult {
-        try await doGenerate(options: options, inputPrompt: .v3(options.prompt))
-    }
-
-    func doGenerate(
-        options: LanguageModelV3CallOptions,
-        v4Prompt: LanguageModelV4Prompt
-    ) async throws -> LanguageModelV3GenerateResult {
-        try await doGenerate(options: options, inputPrompt: .v4(v4Prompt))
-    }
-
-    private func doGenerate(
-        options: LanguageModelV3CallOptions,
-        inputPrompt: InputPrompt
-    ) async throws -> LanguageModelV3GenerateResult {
-        let prepared = try await prepareRequest(options: options, inputPrompt: inputPrompt)
-
-        let url = config.url(.init(modelId: modelIdentifier.rawValue, path: "/responses"))
+        let url = try config.url(.init(modelId: modelIdentifier.rawValue, path: "/responses"))
         let headers = combineHeaders(try config.headers(), options.headers?.mapValues { Optional($0) })
         let normalizedHeaders = headers.compactMapValues { $0 }
 
@@ -87,35 +68,40 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 requestBodyValues: prepared.body,
                 statusCode: 400,
                 responseHeaders: response.responseHeaders,
-                responseBody: nil,
-                isRetryable: false,
-                data: ["code": errorPayload.code]
+                responseBody: try response.rawValue.map { try openAIJSONStringify(jsonValue(from: $0)) },
+                isRetryable: false
             )
         }
 
-        let logprobsRequested: Bool = {
-            guard let logprobs = prepared.openAIOptions?.logprobs else { return false }
-            switch logprobs {
-            case .bool(let flag):
-                return flag
-            case .number:
-                return true
-            }
-        }()
+        guard let output = value.output else {
+            let detail = value.incompleteDetails?.reason
+            throw APICallError(
+                message: detail.flatMap { $0.isEmpty ? nil : "Responses API returned no output (\($0))" } ?? "Responses API returned no output",
+                url: url,
+                requestBodyValues: prepared.body,
+                statusCode: 500,
+                responseHeaders: response.responseHeaders,
+                responseBody: try response.rawValue.map { try openAIJSONStringify(jsonValue(from: $0)) },
+                isRetryable: false
+            )
+        }
+
+        let logprobsRequested = requestsLogprobs(options)
 
         let approvalRequestIdToToolCallIdFromPrompt = extractApprovalRequestIdToToolCallIdMapping(options.prompt)
 
-        let mapped = try mapResponseOutput(
-            value.output ?? [],
+        let mapped = try await mapResponseOutput(
+            output,
             approvalRequestIdToToolCallIdFromPrompt: approvalRequestIdToToolCallIdFromPrompt,
             webSearchToolName: prepared.webSearchToolName,
             toolNameMapping: prepared.toolNameMapping,
             logprobsRequested: logprobsRequested,
-            isShellProviderExecuted: prepared.isShellProviderExecuted
+            isShellProviderExecuted: prepared.isShellProviderExecuted,
+            functionTools: prepared.functionTools
         )
 
         let providerMetadata = makeProviderMetadata(
-            responseId: value.id,
+            responseId: value.id.map(JSONValue.string),
             logprobs: mapped.logprobs,
             serviceTier: value.serviceTier,
             reasoningContext: value.reasoning?.context
@@ -123,9 +109,8 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
 
         let usage = convertOpenAIResponsesUsage(value.usage)
 
-        let outputWarnings = value.warnings?.map { $0.toWarning() } ?? []
         let rawFinishReason = value.incompleteDetails?.reason
-        let finishReason = LanguageModelV3FinishReason(
+        let finishReason = LanguageModelV4FinishReason(
             unified: mapOpenAIResponsesFinishReason(
                 finishReason: rawFinishReason,
                 hasFunctionCall: mapped.hasFunctionCall
@@ -133,41 +118,27 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             raw: rawFinishReason
         )
 
-        return LanguageModelV3GenerateResult(
+        return LanguageModelV4GenerateResult(
             content: mapped.content,
             finishReason: finishReason,
             usage: usage,
             providerMetadata: providerMetadata,
-            request: LanguageModelV3RequestInfo(body: prepared.body),
-            response: LanguageModelV3ResponseInfo(
+            request: LanguageModelV4RequestInfo(body: prepared.body),
+            response: LanguageModelV4ResponseInfo(
                 id: value.id,
                 timestamp: value.createdAt.map { Date(timeIntervalSince1970: $0) },
                 modelId: value.model,
                 headers: response.responseHeaders,
                 body: response.rawValue
             ),
-            warnings: prepared.warnings + outputWarnings
+            warnings: prepared.warnings
         )
     }
 
-    public func doStream(options: LanguageModelV3CallOptions) async throws -> LanguageModelV3StreamResult {
-        try await doStream(options: options, inputPrompt: .v3(options.prompt))
-    }
+    public func doStream(options: LanguageModelV4CallOptions) async throws -> LanguageModelV4StreamResult {
+        let prepared = try await prepareRequest(options: options)
 
-    func doStream(
-        options: LanguageModelV3CallOptions,
-        v4Prompt: LanguageModelV4Prompt
-    ) async throws -> LanguageModelV3StreamResult {
-        try await doStream(options: options, inputPrompt: .v4(v4Prompt))
-    }
-
-    private func doStream(
-        options: LanguageModelV3CallOptions,
-        inputPrompt: InputPrompt
-    ) async throws -> LanguageModelV3StreamResult {
-        let prepared = try await prepareRequest(options: options, inputPrompt: inputPrompt)
-
-        let url = config.url(.init(modelId: modelIdentifier.rawValue, path: "/responses"))
+        let url = try config.url(.init(modelId: modelIdentifier.rawValue, path: "/responses"))
         let headers = combineHeaders(try config.headers(), options.headers?.mapValues { Optional($0) })
         let normalizedHeaders = headers.compactMapValues { $0 }
 
@@ -184,26 +155,32 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             fetch: config.fetch
         )
 
-        let chunkStream = response.value
+        let chunkStream = try await prepareOpenAIStream(
+            stream: response.value,
+            getError: { chunk in
+                if chunk.type == "error" { return chunk.rawValue }
+                if chunk.type == "response.failed", let error = chunk.rawValue.objectValue?["response"]?.objectValue?["error"], error != .null { return chunk.rawValue }
+                return nil
+            },
+            isOutput: { chunk in
+                guard let type = chunk.type else { return false }
+                return !["response.created", "response.in_progress", "response.failed", "error", "unknown_chunk"].contains(type)
+            },
+            url: url,
+            requestBodyValues: prepared.body,
+            responseHeaders: response.responseHeaders
+        )
         let webSearchToolName = prepared.toolNameMapping.toCustomToolName(prepared.webSearchToolName ?? "web_search")
-        let logprobsRequested: Bool = {
-            guard let logprobs = prepared.openAIOptions?.logprobs else { return false }
-            switch logprobs {
-            case .bool(let flag):
-                return flag
-            case .number:
-                return true
-            }
-        }()
+        let logprobsRequested = requestsLogprobs(options)
 
         let approvalRequestIdToToolCallIdFromPrompt = extractApprovalRequestIdToToolCallIdMapping(options.prompt)
 
-        let stream = AsyncThrowingStream<LanguageModelV3StreamPart, Error> { continuation in
+        let stream = AsyncThrowingStream<LanguageModelV4StreamPart, Error> { continuation in
             continuation.yield(.streamStart(warnings: prepared.warnings))
 
-            Task {
-                var finishReason: LanguageModelV3FinishReason = .init(unified: .other, raw: nil)
-                var usage = LanguageModelV3Usage()
+            let task = Task {
+                var finishReason: LanguageModelV4FinishReason = .init(unified: .other, raw: nil)
+                var usage = LanguageModelV4Usage()
                 var logprobs: [JSONValue] = []
                 var responseId: String?
                 var serviceTier: String?
@@ -213,14 +190,17 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
 
                 var ongoingAnnotations: [JSONValue] = []
                 var activeMessagePhase: String?
+                let sourceState = SourceState()
+                let activeOutputItemIds: IndexMap<String> = [:]
 
-                var ongoingToolCalls: [Int: ToolCallState] = [:]
-                var activeReasoning: [String: ReasoningState] = [:]
-                var approvalRequestIdToDummyToolCallIdFromStream: [String: String] = [:]
+                let ongoingToolCalls: IndexMap<ToolCallState> = [:]
+                var activeReasoning: [Data: ReasoningState] = [:]
+                var approvalRequestIdToDummyToolCallIdFromStream: [Data: String] = [:]
                 var hostedToolSearchCallIds: [String] = []
 
                 do {
                     for try await result in chunkStream {
+                        try Task.checkCancellation()
                         if options.includeRawChunks == true, let raw = result.rawJSONValue {
                             continuation.yield(.raw(rawValue: raw))
                         }
@@ -238,50 +218,55 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                                     chunkObject,
                                     webSearchToolName: webSearchToolName,
                                     toolNameMapping: prepared.toolNameMapping,
+                                    functionTools: prepared.functionTools,
                                     ongoingAnnotations: &ongoingAnnotations,
                                     activeMessagePhase: &activeMessagePhase,
-                                    ongoingToolCalls: &ongoingToolCalls,
+                                    activeOutputItemIds: activeOutputItemIds,
+                                    ongoingToolCalls: ongoingToolCalls,
                                     activeReasoning: &activeReasoning,
                                     continuation: continuation
                                 )
                             case "response.output_item.done":
-                                try handleOutputItemDone(
+                                try await handleOutputItemDone(
                                     chunkObject,
                                     webSearchToolName: webSearchToolName,
                                     toolNameMapping: prepared.toolNameMapping,
+                                    functionTools: prepared.functionTools,
                                     ongoingAnnotations: &ongoingAnnotations,
                                     activeMessagePhase: &activeMessagePhase,
+                                    activeOutputItemIds: activeOutputItemIds,
                                     approvalRequestIdToToolCallIdFromPrompt: approvalRequestIdToToolCallIdFromPrompt,
                                     approvalRequestIdToDummyToolCallIdFromStream: &approvalRequestIdToDummyToolCallIdFromStream,
                                     hostedToolSearchCallIds: &hostedToolSearchCallIds,
-                                    ongoingToolCalls: &ongoingToolCalls,
+                                    ongoingToolCalls: ongoingToolCalls,
                                     activeReasoning: &activeReasoning,
                                     isShellProviderExecuted: prepared.isShellProviderExecuted,
+                                    sourceState: sourceState,
                                     hasFunctionCall: &hasFunctionCall,
                                     continuation: continuation
                                 )
                             case "response.function_call_arguments.delta":
                                 handleFunctionCallArgumentsDelta(
                                     chunkObject,
-                                    ongoingToolCalls: &ongoingToolCalls,
+                                    ongoingToolCalls: ongoingToolCalls,
                                     continuation: continuation
                                 )
                             case "response.custom_tool_call_input.delta":
                                 handleFunctionCallArgumentsDelta(
                                     chunkObject,
-                                    ongoingToolCalls: &ongoingToolCalls,
+                                    ongoingToolCalls: ongoingToolCalls,
                                     continuation: continuation
                                 )
                             case "response.apply_patch_call_operation_diff.delta":
-                                handleApplyPatchCallOperationDiffDelta(
+                                try handleApplyPatchCallOperationDiffDelta(
                                     chunkObject,
-                                    ongoingToolCalls: &ongoingToolCalls,
+                                    ongoingToolCalls: ongoingToolCalls,
                                     continuation: continuation
                                 )
                             case "response.apply_patch_call_operation_diff.done":
-                                handleApplyPatchCallOperationDiffDone(
+                                try handleApplyPatchCallOperationDiffDone(
                                     chunkObject,
-                                    ongoingToolCalls: &ongoingToolCalls,
+                                    ongoingToolCalls: ongoingToolCalls,
                                     continuation: continuation
                                 )
                             case "response.image_generation_call.partial_image":
@@ -291,32 +276,35 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                                     continuation: continuation
                                 )
                             case "response.code_interpreter_call_code.delta":
-                                handleCodeInterpreterDelta(
+                                try handleCodeInterpreterDelta(
                                     chunkObject,
-                                    ongoingToolCalls: &ongoingToolCalls,
+                                    ongoingToolCalls: ongoingToolCalls,
                                     continuation: continuation
                                 )
                             case "response.code_interpreter_call_code.done":
                                 handleCodeInterpreterDone(
                                     chunkObject,
-                                    ongoingToolCalls: &ongoingToolCalls,
+                                    ongoingToolCalls: ongoingToolCalls,
                                     continuation: continuation
                                 )
                             case "response.reasoning_summary_part.added":
                                 handleReasoningSummaryPartAdded(
                                     chunkObject,
+                                    activeOutputItemIds: activeOutputItemIds,
                                     activeReasoning: &activeReasoning,
                                     continuation: continuation
                                 )
                             case "response.reasoning_summary_text.delta":
                                 handleReasoningSummaryTextDelta(
                                     chunkObject,
+                                    activeOutputItemIds: activeOutputItemIds,
                                     continuation: continuation
                                 )
                             case "response.reasoning_summary_part.done":
                                 handleReasoningSummaryPartDone(
                                     chunkObject,
                                     store: prepared.store,
+                                    activeOutputItemIds: activeOutputItemIds,
                                     activeReasoning: &activeReasoning,
                                     continuation: continuation
                                 )
@@ -324,6 +312,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                                 handleTextDelta(
                                     chunkObject,
                                     logprobsRequested: logprobsRequested,
+                                    activeOutputItemIds: activeOutputItemIds,
                                     collectedLogprobs: &logprobs,
                                     continuation: continuation
                                 )
@@ -331,12 +320,12 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                                 handleAnnotationAdded(
                                     chunkObject,
                                     ongoingAnnotations: &ongoingAnnotations,
+                                    sourceState: sourceState,
                                     continuation: continuation
                                 )
                             case "response.created":
                                 if let metadata = makeResponseMetadata(from: chunkObject) {
                                     responseId = metadata.id
-                                    serviceTier = metadata.serviceTier ?? serviceTier
                                     continuation.yield(.responseMetadata(
                                         id: metadata.id,
                                         modelId: metadata.modelId,
@@ -346,17 +335,16 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                             case "response.completed", "response.incomplete":
                                 if let metadata = chunkObject["response"], let responseObject = metadata.objectValue {
                                     let rawFinishReason = responseObject["incomplete_details"]?.objectValue?["reason"]?.stringValue
-                                    finishReason = LanguageModelV3FinishReason(
-                                        unified: mapOpenAIResponsesFinishReason(
-                                            finishReason: rawFinishReason,
-                                            hasFunctionCall: hasFunctionCall
-                                        ),
-                                        raw: rawFinishReason
-                                    )
-
-                                    if let usageValue = responseObject["usage"], let usageObject = usageValue.objectValue {
-                                        usage = makeUsage(from: usageObject)
+                                    if !encounteredStreamError {
+                                        finishReason = LanguageModelV4FinishReason(
+                                            unified: mapOpenAIResponsesFinishReason(
+                                                finishReason: rawFinishReason,
+                                                hasFunctionCall: hasFunctionCall
+                                            ),
+                                            raw: rawFinishReason
+                                        )
                                     }
+                                    usage = convertOpenAIResponsesUsage(chunk.usage)
 
                                     if let tier = responseObject["service_tier"]?.stringValue {
                                         serviceTier = tier
@@ -376,30 +364,54 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                                 }
                                 handleResponseFailed(
                                     chunkObject,
+                                    parsedUsage: chunk.usage,
                                     hasFunctionCall: hasFunctionCall,
                                     finishReason: &finishReason,
                                     usage: &usage,
-                                    responseId: &responseId,
-                                    serviceTier: &serviceTier,
                                     encounteredStreamError: &encounteredStreamError,
                                     continuation: continuation
                                 )
                             case "error":
                                 encounteredStreamError = true
-                                finishReason = .init(unified: .error, raw: nil)
-                                continuation.yield(.error(error: chunk.rawValue))
+                                finishReason = .init(unified: .error, raw: "error")
+                                continuation.yield(.error(error: createOpenAIProviderStreamError(chunk.rawValue).map(LanguageModelV4StreamError.providerStreamError) ?? .value(chunk.rawValue)))
                             default:
                                 break
                             }
-                        case .failure:
+                        case .failure(let error, _):
+                            let streamError: any Error
+                            if let raw = result.rawJSONValue, let value = raw.objectValue,
+                               value["choices"]?.arrayValue != nil, value["type"]?.stringValue == nil {
+                                streamError = APICallError(
+                                    message: "Received a Chat Completions stream while using the OpenAI Responses API. "
+                                        + "The default OpenAI provider model uses the Responses API. If your custom baseURL targets a Chat Completions-compatible endpoint, use openai.chat(\"model-id\") or createOpenAI(...).chat(\"model-id\") instead. "
+                                        + "You can also use OpenAICompatibleProvider for OpenAI-compatible providers.",
+                                    url: url,
+                                    requestBodyValues: prepared.body,
+                                    responseHeaders: response.responseHeaders,
+                                    responseBody: try openAIJSONStringify(raw),
+                                    cause: error,
+                                    isRetryable: false,
+                                    data: raw
+                                )
+                            } else {
+                                streamError = error
+                            }
                             encounteredStreamError = true
                             finishReason = .init(unified: .error, raw: nil)
-                            continuation.yield(.error(error: result.streamErrorPayload))
+                            continuation.yield(.error(error: .error(streamError)))
                         }
                     }
 
+                    for annotation in sourceState.fallbackAnnotations where sourceState.usesFallback(annotation) {
+                        continuation.yield(.source(annotationSource(annotation, id: nextSourceId())))
+                    }
+                    for (_, call) in ongoingToolCalls.ordered where call.suppressInputStreaming {
+                        continuation.yield(.toolInputStart(id: call.toolCallId, toolName: call.toolName, providerMetadata: nil, providerExecuted: nil, dynamic: nil, title: nil))
+                        for delta in call.bufferedInputDeltas { continuation.yield(.toolInputDelta(id: call.toolCallId, delta: delta, providerMetadata: nil)) }
+                    }
                     let metadata = makeProviderMetadata(
-                        responseId: responseId,
+                        responseId: responseId.map(JSONValue.string) ?? .null,
                         logprobs: logprobs,
                         serviceTier: serviceTier,
                         reasoningContext: reasoningContext
@@ -415,56 +427,35 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     continuation.finish(throwing: error)
                 }
             }
+            continuation.onTermination = { @Sendable _ in task.cancel() }
         }
 
-        return LanguageModelV3StreamResult(
+        return LanguageModelV4StreamResult(
             stream: stream,
-            request: LanguageModelV3RequestInfo(body: requestBody),
-            response: LanguageModelV3StreamResponseInfo(headers: response.responseHeaders)
+            request: LanguageModelV4RequestInfo(body: requestBody),
+            response: LanguageModelV4StreamResponseInfo(headers: response.responseHeaders)
         )
     }
 
     private struct PreparedRequest {
         let body: OpenAIResponsesRequestBody
-        let warnings: [SharedV3Warning]
+        let warnings: [SharedV4Warning]
         let webSearchToolName: String?
-        let toolNameMapping: OpenAIToolNameMapping
-        let store: Bool
-        let openAIOptions: OpenAIResponsesProviderOptions?
+        let toolNameMapping: ToolNameMapping
+        let store: Bool?
         let isShellProviderExecuted: Bool
+        let functionTools: [LanguageModelV4FunctionTool]
     }
 
-    private enum InputPrompt {
-        case v3(LanguageModelV3Prompt)
-        case v4(LanguageModelV4Prompt)
+    private static func collectCustomProviderToolNames(from tools: [LanguageModelV4Tool]?) -> Set<Data> {
+        Set((tools ?? []).compactMap { tool in
+            guard case .provider(let tool) = tool, tool.id == "openai.custom" else { return nil }
+            return Data(tool.name.utf8)
+        })
     }
 
-    private static func resolveProviderToolName(_ tool: LanguageModelV3ProviderTool) -> String? {
-        guard tool.id == "openai.custom" else {
-            return nil
-        }
-        return tool.name
-    }
-
-    private static func collectCustomProviderToolNames(from tools: [LanguageModelV3Tool]?) -> Set<String> {
-        var names: Set<String> = []
-
-        for tool in tools ?? [] {
-            guard case .provider(let providerTool) = tool,
-                  let providerToolName = resolveProviderToolName(providerTool) else {
-                continue
-            }
-            names.insert(providerToolName)
-        }
-
-        return names
-    }
-
-    private func prepareRequest(
-        options: LanguageModelV3CallOptions,
-        inputPrompt: InputPrompt
-    ) async throws -> PreparedRequest {
-        var warnings: [SharedV3Warning] = []
+    private func prepareRequest(options: LanguageModelV4CallOptions) async throws -> PreparedRequest {
+        var warnings: [SharedV4Warning] = []
 
         func addUnsupportedSetting(_ name: String, details: String? = nil) {
             warnings.append(.unsupported(feature: name, details: details))
@@ -479,16 +470,28 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         var openAIOptions = try await parseProviderOptions(
             provider: providerOptionsName,
             providerOptions: options.providerOptions,
-            schema: openAIResponsesProviderOptionsSchema
+            schema: openAILanguageModelResponsesOptionsSchema
         )
 
         if openAIOptions == nil, providerOptionsName != "openai" {
             openAIOptions = try await parseProviderOptions(
                 provider: "openai",
                 providerOptions: options.providerOptions,
-                schema: openAIResponsesProviderOptionsSchema
+                schema: openAILanguageModelResponsesOptionsSchema
             )
         }
+
+        let modelCapabilities = getOpenAILanguageModelCapabilities(for: modelIdentifier.rawValue)
+        var resolvedReasoningEffort = openAIOptions?.reasoningEffort
+            ?? (isCustomReasoning(options.reasoning) ? options.reasoning?.rawValue : nil)
+        if let effort = resolvedReasoningEffort, let supported = modelCapabilities.supportedReasoningEfforts,
+           !supported.contains(effort) {
+            addUnsupportedSetting("reasoningEffort", details: "\(modelId) only supports the following reasoning efforts: \(supported.joined(separator: ", "))")
+            resolvedReasoningEffort = nil
+        }
+        let resolvedReasoningSummary = openAIOptions?.reasoningSummary
+            ?? (openAIOptions?.nullFields.contains("reasoningSummary") != true
+                && resolvedReasoningEffort != nil && resolvedReasoningEffort != "none" ? "detailed" : nil)
 
         let storeOption = openAIOptions?.store
         let storeForInput = storeOption ?? true
@@ -496,7 +499,6 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         if openAIOptions?.conversation != nil, openAIOptions?.previousResponseId != nil {
             addUnsupportedSetting("conversation", details: "conversation and previousResponseId cannot be used together")
         }
-        let modelCapabilities = getOpenAIResponsesModelConfig(for: modelIdentifier)
         let isReasoningModel = openAIOptions?.forceReasoning ?? modelCapabilities.isReasoningModel
         let systemMessageMode = openAIOptions?.systemMessageMode
             ?? (isReasoningModel ? .developer : modelCapabilities.systemMessageMode)
@@ -504,67 +506,92 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         let hasShellTool = containsProviderTool(options.tools, id: "openai.shell")
         let hasApplyPatchTool = containsProviderTool(options.tools, id: "openai.apply_patch")
         let customProviderToolNames = Self.collectCustomProviderToolNames(from: options.tools)
-        let toolNameMapping = OpenAIToolNameMapping.create(
+        let functionTools = (options.tools ?? []).compactMap { tool -> LanguageModelV4FunctionTool? in
+            if case .function(let function) = tool { return function }; return nil
+        }
+        let toolSearchToolName = (options.tools ?? []).compactMap { tool -> String? in
+            if case .provider(let provider) = tool, provider.id == "openai.tool_search" { return provider.name }; return nil
+        }.first
+        let toolNameMapping = createToolNameMapping(tools: options.tools, providerToolNames: Self.providerToolNames)
+
+        let preparedTools = try await prepareOpenAIResponsesTools(
             tools: options.tools,
-            providerToolNames: Self.providerToolNames,
-            resolveProviderToolName: Self.resolveProviderToolName
+            toolChoice: options.toolChoice,
+            allowedTools: openAIOptions?.allowedTools,
+            toolNameMapping: toolNameMapping,
+            customProviderToolNames: customProviderToolNames,
+            supportsAsyncToolCalling: modelCapabilities.supportsAsyncToolCalling
         )
 
-        let inputResult: (input: OpenAIResponsesInput, warnings: [SharedV3Warning])
-        switch inputPrompt {
-        case .v3(let prompt):
-            inputResult = try await OpenAIResponsesInputBuilder.makeInput(
-                prompt: prompt,
-                providerOptionsName: providerOptionsName,
-                toolNameMapping: toolNameMapping,
-                customProviderToolNames: customProviderToolNames,
-                systemMessageMode: systemMessageMode,
-                fileIdPrefixes: config.fileIdPrefixes,
-                store: storeForInput,
-                hasConversation: hasConversation,
-                hasPreviousResponseId: openAIOptions?.previousResponseId != nil,
-                passThroughUnsupportedFiles: openAIOptions?.passThroughUnsupportedFiles ?? false,
-                hasLocalShellTool: hasLocalShellTool,
-                hasShellTool: hasShellTool,
-                hasApplyPatchTool: hasApplyPatchTool
-            )
-        case .v4(let prompt):
-            inputResult = try await OpenAIResponsesInputBuilder.makeInput(
-                prompt: prompt,
-                providerOptionsName: providerOptionsName,
-                toolNameMapping: toolNameMapping,
-                customProviderToolNames: customProviderToolNames,
-                systemMessageMode: systemMessageMode,
-                fileIdPrefixes: config.fileIdPrefixes,
-                store: storeForInput,
-                hasConversation: hasConversation,
-                hasPreviousResponseId: openAIOptions?.previousResponseId != nil,
-                passThroughUnsupportedFiles: openAIOptions?.passThroughUnsupportedFiles ?? false,
-                hasLocalShellTool: hasLocalShellTool,
-                hasShellTool: hasShellTool,
-                hasApplyPatchTool: hasApplyPatchTool
-            )
+        let configurationUpdateUnsupportedReason: String?
+        if !modelCapabilities.supportsConfigurationUpdate {
+            configurationUpdateUnsupportedReason = "reasoningEffortUpdate is only supported by GPT-6 and later models"
+        } else if openAIOptions?.reasoningMode == .pro || openAIOptions?.contextManagement != nil || openAIOptions?.truncation == "auto" {
+            configurationUpdateUnsupportedReason = "reasoningEffortUpdate requires standard reasoning mode without automatic compaction or automatic truncation"
+        } else { configurationUpdateUnsupportedReason = nil }
+
+        func updateEffortUnsupportedReason(_ effort: String) -> String? {
+            guard let supported = modelCapabilities.supportedReasoningEfforts, !supported.contains(effort) else { return nil }
+            return "\(modelId) only supports the following reasoning efforts: \(supported.joined(separator: ", "))"
         }
-        let (input, inputWarnings) = inputResult
+
+        var (input, inputWarnings) = try await OpenAIResponsesInputBuilder.makeInput(
+            prompt: options.prompt,
+            providerOptionsName: providerOptionsName,
+            toolNameMapping: toolNameMapping,
+            customProviderToolNames: customProviderToolNames,
+            outputSchemaToolNames: preparedTools.outputSchemaToolNames,
+            systemMessageMode: systemMessageMode,
+            fileIdPrefixes: config.fileIdPrefixes,
+            store: storeForInput,
+            hasConversation: hasConversation,
+            hasPreviousResponseId: openAIOptions?.previousResponseId != nil,
+            passThroughUnsupportedFiles: openAIOptions?.passThroughUnsupportedFiles ?? false,
+            hasLocalShellTool: hasLocalShellTool,
+            hasShellTool: hasShellTool,
+            hasApplyPatchTool: hasApplyPatchTool,
+            hasComputerTool: containsProviderTool(options.tools, id: "openai.computer"),
+            explicitMessageItemType: config.explicitMessageItemType ?? false,
+            isReasoningModel: isReasoningModel,
+            configurationUpdateUnsupportedReason: configurationUpdateUnsupportedReason,
+            toolSearchToolName: toolSearchToolName
+        )
         warnings.append(contentsOf: inputWarnings)
+        for item in input where item.objectValue?["type"] == .string("configuration_update") {
+            if let effort = item.objectValue?["reasoning"]?.objectValue?["effort"]?.stringValue,
+               let reason = updateEffortUnsupportedReason(effort) {
+                throw UnsupportedFunctionalityError(functionality: "Message-level reasoningEffortUpdate", message: reason)
+            }
+        }
+        if let effort = openAIOptions?.reasoningEffortUpdate {
+            if let reason = configurationUpdateUnsupportedReason ?? updateEffortUnsupportedReason(effort) {
+                addUnsupportedSetting("reasoningEffortUpdate", details: reason)
+            } else {
+                let update: JSONValue = .object(["type": .string("configuration_update"), "reasoning": .object(["effort": .string(effort)])])
+                if input.first != update { input.insert(update, at: 0) }
+            }
+        }
+        for (first, second) in zip(input, input.dropFirst()) {
+            if first.objectValue?["type"] == .string("configuration_update"), second.objectValue?["type"] == .string("configuration_update") {
+                throw UnsupportedFunctionalityError(functionality: "Adjacent reasoning effort configuration updates")
+            }
+        }
+        if openAIOptions?.compactionTrigger == true { input.append(.object(["type": .string("compaction_trigger")])) }
 
         let strictJsonSchema = openAIOptions?.strictJsonSchema ?? true
         let webSearchToolName = findWebSearchToolName(options.tools)
 
-        var includeSet: Set<OpenAIResponsesIncludeValue> = []
-        if let includes = openAIOptions?.include {
-            includeSet.formUnion(includes.map(\.requestIncludeValue))
-        }
-
+        var include = openAIOptions?.include?.map(\.requestIncludeValue)
         func addInclude(_ value: OpenAIResponsesIncludeValue) {
-            includeSet.insert(value)
+            if include == nil { include = [value] }
+            else if !include!.contains(value) { include!.append(value) }
         }
 
-        var topLogprobs: Double?
+        var topLogprobs: Int?
         if let logprobs = openAIOptions?.logprobs {
             switch logprobs {
             case .bool(let flag) where flag:
-                topLogprobs = Double(TOP_LOGPROBS_MAX)
+                topLogprobs = TOP_LOGPROBS_MAX
             case .bool:
                 break
             case .number(let value):
@@ -575,7 +602,8 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             addInclude(.messageOutputTextLogprobs)
         }
 
-        if webSearchToolName != nil {
+        if let webSearchToolName, !webSearchToolName.isEmpty,
+           config.supportsWebSearchSourcesInclude != false, openAIOptions?.includeWebSearchSources != false {
             addInclude(.webSearchCallActionSources)
         }
         if containsProviderTool(options.tools, id: "openai.code_interpreter") {
@@ -586,32 +614,24 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             addInclude(.reasoningEncryptedContent)
         }
 
-        let preparedTools = try await prepareOpenAIResponsesTools(
-            tools: options.tools,
-            toolChoice: options.toolChoice,
-            allowedTools: openAIOptions?.allowedTools,
-            toolNameMapping: toolNameMapping,
-            customProviderToolNames: customProviderToolNames
-        )
-        warnings.append(contentsOf: preparedTools.warnings)
-
-        let textOptions = makeTextOptions(
+        let textOptions = try makeTextOptions(
             responseFormat: options.responseFormat,
             textVerbosity: openAIOptions?.textVerbosity,
-            strictJsonSchema: strictJsonSchema
+            strictJsonSchema: strictJsonSchema,
+            warnings: &warnings
         )
 
         var reasoningValue: JSONValue?
         if isReasoningModel,
-           openAIOptions?.reasoningEffort != nil
-            || openAIOptions?.reasoningSummary != nil
+           resolvedReasoningEffort != nil
+            || resolvedReasoningSummary != nil
             || openAIOptions?.reasoningMode != nil
             || openAIOptions?.reasoningContext != nil {
             var payload: [String: JSONValue] = [:]
-            if let effort = openAIOptions?.reasoningEffort {
+            if let effort = resolvedReasoningEffort {
                 payload["effort"] = .string(effort)
             }
-            if let summary = openAIOptions?.reasoningSummary {
+            if let summary = resolvedReasoningSummary {
                 payload["summary"] = .string(summary)
             }
             if let mode = openAIOptions?.reasoningMode {
@@ -621,7 +641,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 payload["context"] = .string(context.rawValue)
             }
             reasoningValue = .object(payload)
-        } else {
+        } else if !isReasoningModel {
             if openAIOptions?.reasoningEffort != nil {
                 addUnsupportedSetting("reasoningEffort", details: "reasoningEffort is not supported for non-reasoning models")
             }
@@ -652,7 +672,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             user: openAIOptions?.user,
             instructions: openAIOptions?.instructions,
             serviceTier: openAIOptions?.serviceTier,
-            include: includeSet.isEmpty ? nil : includeSet.map { $0.rawValue },
+            include: include?.map(\.rawValue),
             promptCacheKey: openAIOptions?.promptCacheKey,
             promptCacheOptions: openAIOptions?.promptCacheOptions,
             promptCacheRetention: openAIOptions?.promptCacheRetention,
@@ -670,8 +690,27 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             toolChoice: preparedTools.toolChoice
         )
 
+        let nullableKeys: [String: OpenAIResponsesRequestBody.CodingKeys] = [
+            "conversation": .conversation, "maxToolCalls": .maxToolCalls,
+            "parallelToolCalls": .parallelToolCalls, "previousResponseId": .previousResponseId,
+            "store": .store, "user": .user, "instructions": .instructions, "serviceTier": .serviceTier,
+            "include": .include, "promptCacheKey": .promptCacheKey, "promptCacheRetention": .promptCacheRetention,
+            "safetyIdentifier": .safetyIdentifier, "truncation": .truncation
+        ]
+        body.nullFields = Set((openAIOptions?.nullFields ?? []).compactMap { key in
+            key == "include" && body.include != nil ? nil : nullableKeys[key]
+        })
+        if modelCapabilities.supportsConfigurationUpdate, body.promptCacheRetention != nil {
+            body.promptCacheRetention = nil
+            addUnsupportedSetting("promptCacheRetention", details: "promptCacheRetention is not supported by GPT-6 and later models; use promptCacheOptions instead")
+        }
+
         if isReasoningModel {
-            let allowsNonReasoningParameters = openAIOptions?.reasoningEffort == "none"
+            var effectiveReasoningEffort = resolvedReasoningEffort
+            for item in input where item.objectValue?["type"] == .string("configuration_update") {
+                effectiveReasoningEffort = item.objectValue?["reasoning"]?.objectValue?["effort"]?.stringValue
+            }
+            let allowsNonReasoningParameters = effectiveReasoningEffort == "none"
                 && modelCapabilities.supportsNonReasoningParameters
 
             if !allowsNonReasoningParameters {
@@ -683,6 +722,14 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     addUnsupportedSetting("topP", details: "topP is not supported for reasoning models")
                     body.topP = nil
                 }
+                if modelCapabilities.supportedReasoningEfforts != nil,
+                   body.topLogprobs != nil || body.include?.contains(OpenAIResponsesIncludeValue.messageOutputTextLogprobs.rawValue) == true {
+                    body.topLogprobs = nil
+                    let filtered = body.include?.filter { $0 != OpenAIResponsesIncludeValue.messageOutputTextLogprobs.rawValue }
+                    body.include = filtered?.isEmpty == false ? filtered : nil
+                    body.nullFields.remove(.include)
+                    addUnsupportedSetting("logprobs", details: "logprobs is not supported for reasoning models")
+                }
             }
         }
 
@@ -691,7 +738,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             case "flex" where !modelCapabilities.supportsFlexProcessing:
                 addUnsupportedSetting("serviceTier", details: "flex processing is only available for o3, o4-mini, and gpt-5 models")
                 body.serviceTier = nil
-            case "priority" where !modelCapabilities.supportsPriorityProcessing:
+            case let tier where (tier == "priority" || tier == "fast") && !modelCapabilities.supportsPriorityProcessing:
                 addUnsupportedSetting("serviceTier", details: "priority processing is only available for supported models (gpt-4, gpt-5, gpt-5-mini, o3, o4-mini) and requires Enterprise access. gpt-5-nano is not supported")
                 body.serviceTier = nil
             default:
@@ -701,20 +748,45 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
 
         return PreparedRequest(
             body: body,
-            warnings: warnings,
+            warnings: warnings + preparedTools.warnings,
             webSearchToolName: webSearchToolName,
             toolNameMapping: toolNameMapping,
-            store: storeForInput,
-            openAIOptions: openAIOptions,
-            isShellProviderExecuted: shellToolIsProviderExecuted(options.tools)
+            store: storeOption,
+            isShellProviderExecuted: shellToolIsProviderExecuted(options.tools),
+            functionTools: functionTools
+        )
+    }
+
+    private func callerMetadata(_ value: JSONValue?) -> JSONValue? {
+        guard let value, value != .null else { return nil }
+        if case .object(let caller) = value, caller["type"] == .string("program") {
+            return .object(["type": .string("program"), "callerId": caller["caller_id"]!])
+        }
+        return value
+    }
+
+    private func programCall(_ item: [String: JSONValue], toolNameMapping: ToolNameMapping) throws -> LanguageModelV4ToolCall {
+        LanguageModelV4ToolCall(
+            toolCallId: item["call_id"]!.stringValue!, toolName: toolNameMapping.toCustomToolName("programmatic_tool_calling"),
+            input: try openAIJSONStringify(.object(["code": item["code"]!, "fingerprint": item["fingerprint"]!])),
+            providerExecuted: true, providerMetadata: openAIProviderMetadata(["itemId": item["id"]!])
+        )
+    }
+
+    private func programResult(_ item: [String: JSONValue], toolNameMapping: ToolNameMapping) -> LanguageModelV4ToolResult {
+        LanguageModelV4ToolResult(
+            toolCallId: item["call_id"]!.stringValue!, toolName: toolNameMapping.toCustomToolName("programmatic_tool_calling"),
+            result: .object(["result": item["result"]!, "status": item["status"]!]),
+            providerMetadata: openAIProviderMetadata(["itemId": item["id"]!])
         )
     }
 
     private func makeTextOptions(
-        responseFormat: LanguageModelV3ResponseFormat?,
+        responseFormat: LanguageModelV4ResponseFormat?,
         textVerbosity: String?,
-        strictJsonSchema: Bool
-    ) -> JSONValue? {
+        strictJsonSchema: Bool,
+        warnings: inout [SharedV4Warning]
+    ) throws -> JSONValue? {
         var payload: [String: JSONValue] = [:]
 
         if let responseFormat {
@@ -731,7 +803,9 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     if let description {
                         formatPayload["description"] = .string(description)
                     }
-                    formatPayload["schema"] = schema
+                    let normalized = try normalizeOpenAIJsonSchema(schema)
+                    formatPayload["schema"] = normalized.schema
+                    warnings.append(contentsOf: normalized.warnings)
                 }
                 payload["format"] = .object(formatPayload)
             }
@@ -744,7 +818,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         return payload.isEmpty ? nil : .object(payload)
     }
 
-    private func containsLocalShellTool(_ tools: [LanguageModelV3Tool]?) -> Bool {
+    private func containsLocalShellTool(_ tools: [LanguageModelV4Tool]?) -> Bool {
         guard let tools else { return false }
         return tools.contains { tool in
             if case .provider(let providerTool) = tool {
@@ -754,7 +828,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         }
     }
 
-    private func containsProviderTool(_ tools: [LanguageModelV3Tool]?, id: String) -> Bool {
+    private func containsProviderTool(_ tools: [LanguageModelV4Tool]?, id: String) -> Bool {
         guard let tools else { return false }
         return tools.contains { tool in
             if case .provider(let providerTool) = tool {
@@ -764,7 +838,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         }
     }
 
-    private func findWebSearchToolName(_ tools: [LanguageModelV3Tool]?) -> String? {
+    private func findWebSearchToolName(_ tools: [LanguageModelV4Tool]?) -> String? {
         guard let tools else { return nil }
         for tool in tools {
             if case .provider(let providerTool) = tool,
@@ -775,7 +849,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         return nil
     }
 
-    private func shellToolIsProviderExecuted(_ tools: [LanguageModelV3Tool]?) -> Bool {
+    private func shellToolIsProviderExecuted(_ tools: [LanguageModelV4Tool]?) -> Bool {
         guard let tools else { return false }
 
         for tool in tools {
@@ -795,22 +869,21 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
     }
 
     private struct MappedResponse {
-        let content: [LanguageModelV3Content]
+        let content: [LanguageModelV4Content]
         let logprobs: [JSONValue]
         let hasFunctionCall: Bool
     }
 
-    private func extractApprovalRequestIdToToolCallIdMapping(_ prompt: LanguageModelV3Prompt) -> [String: String] {
-        var mapping: [String: String] = [:]
+    private func extractApprovalRequestIdToToolCallIdMapping(_ prompt: LanguageModelV4Prompt) -> [Data: String] {
+        var mapping: [Data: String] = [:]
         for message in prompt {
             guard case .assistant(let parts, _) = message else { continue }
             for part in parts {
                 guard case .toolCall(let toolCall) = part else { continue }
                 let providerOptions = toolCall.providerOptions
                 let approvalRequestId = providerOptions?["openai"]?["approvalRequestId"]?.stringValue
-                    ?? providerOptions?[providerOptionsName]?["approvalRequestId"]?.stringValue
                 if let approvalRequestId {
-                    mapping[approvalRequestId] = toolCall.toolCallId
+                    mapping[Data(approvalRequestId.utf8)] = toolCall.toolCallId
                 }
             }
         }
@@ -819,16 +892,26 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
 
     private func mapResponseOutput(
         _ output: [JSONValue],
-        approvalRequestIdToToolCallIdFromPrompt: [String: String],
+        approvalRequestIdToToolCallIdFromPrompt: [Data: String],
         webSearchToolName: String?,
-        toolNameMapping: OpenAIToolNameMapping,
+        toolNameMapping: ToolNameMapping,
         logprobsRequested: Bool,
-        isShellProviderExecuted: Bool
-    ) throws -> MappedResponse {
-        var content: [LanguageModelV3Content] = []
+        isShellProviderExecuted: Bool,
+        functionTools: [LanguageModelV4FunctionTool]
+    ) async throws -> MappedResponse {
+        var content: [LanguageModelV4Content] = []
         var logprobs: [JSONValue] = []
         var hasFunctionCall = false
         var hostedToolSearchCallIds: [String] = []
+        let sourceState = SourceState()
+        sourceState.hasWebSearchActionSources = output.contains { part in
+            guard let value = part.objectValue, value["type"] == .string("web_search_call"),
+                  let action = value["action"]?.objectValue, action["type"] == .string("search") else { return false }
+            return action["sources"]?.arrayValue?.contains { $0.objectValue?["type"] == .string("url") } == true
+        }
+        sourceState.hasFileSearchResults = output.contains { part in
+            part.objectValue?["type"] == .string("file_search_call") && !(part.objectValue?["results"]?.arrayValue ?? []).isEmpty
+        }
 
         for item in output {
             guard let object = item.objectValue,
@@ -853,7 +936,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 for entry in summary {
                     guard let entryObject = entry.objectValue,
                           let text = entryObject["text"]?.stringValue else { continue }
-                    content.append(.reasoning(LanguageModelV3Reasoning(text: text, providerMetadata: metadata)))
+                    content.append(.reasoning(LanguageModelV4Reasoning(text: text, providerMetadata: metadata)))
                 }
 
             case "message":
@@ -873,8 +956,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                         logprobs.append(logprobValue)
                     }
 
-                    let rawAnnotations = partObject["annotations"]?.arrayValue ?? []
-                    let annotations = rawAnnotations.compactMap { filterOpenAIResponsesAnnotation($0) }
+                    let annotations = partObject["annotations"]!.arrayValue!
                     var textMetadataItems: [String: JSONValue] = ["itemId": .string(itemId)]
                     if let phase = object["phase"]?.stringValue {
                         textMetadataItems["phase"] = .string(phase)
@@ -884,84 +966,10 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     }
                     let textMetadata = openAIProviderMetadata(textMetadataItems)
 
-                    content.append(.text(LanguageModelV3Text(text: text, providerMetadata: textMetadata)))
+                    content.append(.text(LanguageModelV4Text(text: text, citations: citations(annotations), providerMetadata: textMetadata)))
 
-                    for annotation in annotations {
-                        guard let annotationObject = annotation.objectValue,
-                              let annotationType = annotationObject["type"]?.stringValue else {
-                            continue
-                        }
-
-                        switch annotationType {
-                        case "url_citation":
-                            guard let url = annotationObject["url"]?.stringValue else { continue }
-                            let title = annotationObject["title"]?.stringValue
-                            content.append(.source(.url(
-                                id: nextSourceId(),
-                                url: url,
-                                title: title,
-                                providerMetadata: nil
-                            )))
-
-                        case "file_citation":
-                            guard let fileId = annotationObject["file_id"]?.stringValue,
-                                  let filename = annotationObject["filename"]?.stringValue else { continue }
-
-                            var metadataItems: [String: JSONValue] = [
-                                "type": .string("file_citation"),
-                                "fileId": .string(fileId)
-                            ]
-                            if let index = annotationObject["index"], index != .null {
-                                metadataItems["index"] = index
-                            }
-
-                            content.append(.source(.document(
-                                id: nextSourceId(),
-                                mediaType: "text/plain",
-                                title: filename,
-                                filename: filename,
-                                providerMetadata: openAIProviderMetadata(metadataItems)
-                            )))
-
-                        case "container_file_citation":
-                            guard let fileId = annotationObject["file_id"]?.stringValue,
-                                  let containerId = annotationObject["container_id"]?.stringValue,
-                                  let filename = annotationObject["filename"]?.stringValue else { continue }
-
-                            content.append(.source(.document(
-                                id: nextSourceId(),
-                                mediaType: "text/plain",
-                                title: filename,
-                                filename: filename,
-                                providerMetadata: openAIProviderMetadata([
-                                    "type": .string("container_file_citation"),
-                                    "fileId": .string(fileId),
-                                    "containerId": .string(containerId)
-                                ])
-                            )))
-
-                        case "file_path":
-                            guard let fileId = annotationObject["file_id"]?.stringValue else { continue }
-
-                            var metadataItems: [String: JSONValue] = [
-                                "type": .string("file_path"),
-                                "fileId": .string(fileId)
-                            ]
-                            if let index = annotationObject["index"], index != .null {
-                                metadataItems["index"] = index
-                            }
-
-                            content.append(.source(.document(
-                                id: nextSourceId(),
-                                mediaType: "application/octet-stream",
-                                title: fileId,
-                                filename: fileId,
-                                providerMetadata: openAIProviderMetadata(metadataItems)
-                            )))
-
-                        default:
-                            break
-                        }
+                    for annotation in annotations where sourceState.usesFallback(annotation) {
+                        content.append(.source(annotationSource(annotation, id: nextSourceId())))
                     }
                 }
 
@@ -973,17 +981,21 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 }
                 hasFunctionCall = true
 
-                let providerMetadata = openAIProviderMetadata([
-                    "itemId": object["id"]?.stringValue.map(JSONValue.string) ?? .null
-                ])
+                var callMetadata: [String: JSONValue] = ["itemId": object["id"]!]
+                for key in ["async", "namespace"] { if let value = object[key], value != .null { callMetadata[key] = value } }
+                callMetadata["caller"] = callerMetadata(object["caller"])
+                let providerMetadata = openAIProviderMetadata(callMetadata)
 
-                content.append(.toolCall(LanguageModelV3ToolCall(
-                    toolCallId: toolCallId,
-                    toolName: toolName,
-                    input: input,
-                    providerExecuted: nil,
-                    providerMetadata: providerMetadata
-                )))
+                let call = LanguageModelV4ToolCall(toolCallId: toolCallId, toolName: toolName, input: input, providerMetadata: providerMetadata)
+                if let expanded = try await OpenAIParallelCalls.expand(call, itemId: object["id"]!.stringValue!, tools: functionTools, namespace: providerOptionsName) {
+                    content.append(contentsOf: expanded.map(LanguageModelV4Content.toolCall))
+                } else { content.append(.toolCall(call)) }
+
+            case "program":
+                content.append(.toolCall(try programCall(object, toolNameMapping: toolNameMapping)))
+
+            case "program_output":
+                content.append(.toolResult(programResult(object, toolNameMapping: toolNameMapping)))
 
             case "custom_tool_call":
                 guard let toolCallId = object["call_id"]?.stringValue,
@@ -993,13 +1005,13 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 }
                 hasFunctionCall = true
 
-                let providerMetadata = openAIProviderMetadata([
-                    "itemId": object["id"]?.stringValue.map(JSONValue.string) ?? .null
-                ])
+                var metadata: [String: JSONValue] = ["itemId": object["id"] ?? .null]
+                if let value = object["async"], value != .null { metadata["async"] = value }
+                let providerMetadata = openAIProviderMetadata(metadata)
                 let toolName = toolNameMapping.toCustomToolName(providerToolName)
-                let input = try jsonString(from: .string(rawInput))
+                let input = try openAIJSONStringify(.string(rawInput))
 
-                content.append(.toolCall(LanguageModelV3ToolCall(
+                content.append(.toolCall(LanguageModelV4ToolCall(
                     toolCallId: toolCallId,
                     toolName: toolName,
                     input: input,
@@ -1015,14 +1027,12 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     hostedToolSearchCallIds.append(toolCallId)
                 }
 
-                let inputValue: JSONValue = .object([
-                    "arguments": object["arguments"] ?? .null,
-                    "call_id": object["call_id"] ?? .null
-                ])
-                content.append(.toolCall(LanguageModelV3ToolCall(
+                var inputValue: [String: JSONValue] = ["call_id": object["call_id"]!]
+                inputValue["arguments"] = object["arguments"]
+                content.append(.toolCall(LanguageModelV4ToolCall(
                     toolCallId: toolCallId,
                     toolName: toolNameMapping.toCustomToolName("tool_search"),
-                    input: try jsonString(from: inputValue),
+                    input: try openAIJSONStringify(.object(inputValue)),
                     providerExecuted: isHosted ? true : nil,
                     providerMetadata: openAIProviderMetadata(["itemId": .string(itemId)])
                 )))
@@ -1032,7 +1042,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 let toolCallId = object["call_id"]?.stringValue
                     ?? (hostedToolSearchCallIds.isEmpty ? nil : hostedToolSearchCallIds.removeFirst())
                     ?? itemId
-                content.append(.toolResult(LanguageModelV3ToolResult(
+                content.append(.toolResult(LanguageModelV4ToolResult(
                     toolCallId: toolCallId,
                     toolName: toolNameMapping.toCustomToolName("tool_search"),
                     result: .object([
@@ -1052,7 +1062,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 if let encryptedContent = object["encrypted_content"]?.stringValue {
                     metadataItems["encryptedContent"] = .string(encryptedContent)
                 }
-                content.append(.custom(LanguageModelV3CustomContent(
+                content.append(.custom(LanguageModelV4CustomContent(
                     kind: "openai.compaction",
                     providerMetadata: openAIProviderMetadata(metadataItems)
                 )))
@@ -1062,8 +1072,9 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                       let mappedOutput = mapWebSearchOutput(object["action"]) else { continue }
 
                 let toolName = toolNameMapping.toCustomToolName(webSearchToolName ?? "web_search")
+                let isError = object["status"] == .string("failed") || object["status"] == .string("incomplete")
 
-                content.append(.toolCall(LanguageModelV3ToolCall(
+                content.append(.toolCall(LanguageModelV4ToolCall(
                     toolCallId: toolCallId,
                     toolName: toolName,
                     input: "{}",
@@ -1071,14 +1082,15 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     providerMetadata: nil
                 )))
 
-                content.append(.toolResult(LanguageModelV3ToolResult(
+                content.append(.toolResult(LanguageModelV4ToolResult(
                     toolCallId: toolCallId,
                     toolName: toolName,
-                    result: mappedOutput,
-                    isError: nil,
+                    result: isError ? .object(["status": object["status"]!]) : mappedOutput,
+                    isError: isError ? true : nil,
                     preliminary: nil,
                     providerMetadata: nil
                 )))
+                content.append(contentsOf: webSources(object["action"], state: sourceState).map(LanguageModelV4Content.source))
 
             case "mcp_call":
                 guard let itemId = object["id"]?.stringValue,
@@ -1089,10 +1101,10 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 }
 
                 let approvalRequestId = object["approval_request_id"]?.stringValue
-                let toolCallId = approvalRequestId.flatMap { approvalRequestIdToToolCallIdFromPrompt[$0] } ?? itemId
+                let toolCallId = approvalRequestId.flatMap { approvalRequestIdToToolCallIdFromPrompt[Data($0.utf8)] } ?? itemId
                 let toolName = "mcp.\(name)"
 
-                content.append(.toolCall(LanguageModelV3ToolCall(
+                content.append(.toolCall(LanguageModelV4ToolCall(
                     toolCallId: toolCallId,
                     toolName: toolName,
                     input: arguments,
@@ -1115,7 +1127,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 }
 
                 let metadata = openAIProviderMetadata(["itemId": .string(itemId)])
-                content.append(.toolResult(LanguageModelV3ToolResult(
+                content.append(.toolResult(LanguageModelV4ToolResult(
                     toolCallId: toolCallId,
                     toolName: toolName,
                     result: .object(resultPayload),
@@ -1139,7 +1151,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 let dummyToolCallId = config.generateId?() ?? generateID()
                 let toolName = "mcp.\(name)"
 
-                content.append(.toolCall(LanguageModelV3ToolCall(
+                content.append(.toolCall(LanguageModelV4ToolCall(
                     toolCallId: dummyToolCallId,
                     toolName: toolName,
                     input: arguments,
@@ -1148,17 +1160,27 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     providerMetadata: nil
                 )))
 
-                content.append(.toolApprovalRequest(LanguageModelV3ToolApprovalRequest(
+                content.append(.toolApprovalRequest(LanguageModelV4ToolApprovalRequest(
                     approvalId: approvalRequestId,
                     toolCallId: dummyToolCallId,
                     providerMetadata: nil
                 )))
 
             case "computer_call":
+                if let callId = object["call_id"]?.stringValue {
+                    hasFunctionCall = true
+                    content.append(.toolCall(LanguageModelV4ToolCall(
+                        toolCallId: callId,
+                        toolName: toolNameMapping.toCustomToolName("computer"),
+                        input: try openAIJSONStringify(mapOpenAIComputerCallInput(object)),
+                        providerMetadata: openAIProviderMetadata(["itemId": object["id"]!])
+                    )))
+                    continue
+                }
                 guard let toolCallId = object["id"]?.stringValue else { continue }
                 let status = object["status"]?.stringValue ?? "completed"
 
-                content.append(.toolCall(LanguageModelV3ToolCall(
+                content.append(.toolCall(LanguageModelV4ToolCall(
                     toolCallId: toolCallId,
                     toolName: toolNameMapping.toCustomToolName("computer_use"),
                     input: "",
@@ -1170,7 +1192,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     "type": .string("computer_use_tool_result"),
                     "status": .string(status)
                 ])
-                content.append(.toolResult(LanguageModelV3ToolResult(
+                content.append(.toolResult(LanguageModelV4ToolResult(
                     toolCallId: toolCallId,
                     toolName: toolNameMapping.toCustomToolName("computer_use"),
                     result: resultValue,
@@ -1182,7 +1204,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             case "file_search_call":
                 guard let toolCallId = object["id"]?.stringValue else { continue }
 
-                content.append(.toolCall(LanguageModelV3ToolCall(
+                content.append(.toolCall(LanguageModelV4ToolCall(
                     toolCallId: toolCallId,
                     toolName: toolNameMapping.toCustomToolName("file_search"),
                     input: "{}",
@@ -1213,7 +1235,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     "results": resultsArray.map(JSONValue.array) ?? .null
                 ])
 
-                content.append(.toolResult(LanguageModelV3ToolResult(
+                content.append(.toolResult(LanguageModelV4ToolResult(
                     toolCallId: toolCallId,
                     toolName: toolNameMapping.toCustomToolName("file_search"),
                     result: resultValue,
@@ -1221,6 +1243,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     preliminary: nil,
                     providerMetadata: nil
                 )))
+                content.append(contentsOf: fileSources(object["results"], state: sourceState).map(LanguageModelV4Content.source))
 
             case "code_interpreter_call":
                 guard let toolCallId = object["id"]?.stringValue,
@@ -1234,9 +1257,9 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     inputPayload["code"] = code
                 }
                 let inputValue: JSONValue = .object(inputPayload)
-                let inputString = try jsonString(from: inputValue)
+                let inputString = try openAIJSONStringify(inputValue)
 
-                content.append(.toolCall(LanguageModelV3ToolCall(
+                content.append(.toolCall(LanguageModelV4ToolCall(
                     toolCallId: toolCallId,
                     toolName: toolNameMapping.toCustomToolName("code_interpreter"),
                     input: inputString,
@@ -1249,7 +1272,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     resultPayload["outputs"] = outputs
                 }
                 let resultValue: JSONValue = .object(resultPayload)
-                content.append(.toolResult(LanguageModelV3ToolResult(
+                content.append(.toolResult(LanguageModelV4ToolResult(
                     toolCallId: toolCallId,
                     toolName: toolNameMapping.toCustomToolName("code_interpreter"),
                     result: resultValue,
@@ -1264,7 +1287,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     continue
                 }
 
-                content.append(.toolCall(LanguageModelV3ToolCall(
+                content.append(.toolCall(LanguageModelV4ToolCall(
                     toolCallId: toolCallId,
                     toolName: toolNameMapping.toCustomToolName("image_generation"),
                     input: "{}",
@@ -1273,7 +1296,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 )))
 
                 let resultValue: JSONValue = .object(["result": .string(resultString)])
-                content.append(.toolResult(LanguageModelV3ToolResult(
+                content.append(.toolResult(LanguageModelV4ToolResult(
                     toolCallId: toolCallId,
                     toolName: toolNameMapping.toCustomToolName("image_generation"),
                     result: resultValue,
@@ -1295,10 +1318,10 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                         "commands": .array(commands.map(JSONValue.string))
                     ])
                 ])
-                let inputString = try jsonString(from: inputValue)
+                let inputString = try openAIJSONStringify(inputValue)
                 let metadata = openAIProviderMetadata(["itemId": .string(itemId)])
 
-                content.append(.toolCall(LanguageModelV3ToolCall(
+                content.append(.toolCall(LanguageModelV4ToolCall(
                     toolCallId: toolCallId,
                     toolName: toolNameMapping.toCustomToolName("shell"),
                     input: inputString,
@@ -1349,7 +1372,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     "output": .array(mappedOutputs)
                 ])
 
-                content.append(.toolResult(LanguageModelV3ToolResult(
+                content.append(.toolResult(LanguageModelV4ToolResult(
                     toolCallId: toolCallId,
                     toolName: toolNameMapping.toCustomToolName("shell"),
                     result: resultValue,
@@ -1359,6 +1382,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 )))
 
             case "apply_patch_call":
+                hasFunctionCall = true
                 guard let toolCallId = object["call_id"]?.stringValue,
                       let operation = object["operation"],
                       let itemId = object["id"]?.stringValue else {
@@ -1369,10 +1393,10 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     "callId": .string(toolCallId),
                     "operation": operation
                 ])
-                let inputString = try jsonString(from: inputValue)
+                let inputString = try openAIJSONStringify(inputValue)
                 let metadata = openAIProviderMetadata(["itemId": .string(itemId)])
 
-                content.append(.toolCall(LanguageModelV3ToolCall(
+                content.append(.toolCall(LanguageModelV4ToolCall(
                     toolCallId: toolCallId,
                     toolName: toolNameMapping.toCustomToolName("apply_patch"),
                     input: inputString,
@@ -1382,36 +1406,12 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
 
             case "local_shell_call":
                 guard let toolCallId = object["call_id"]?.stringValue,
-                      let actionObject = object["action"]?.objectValue,
-                      let actionType = actionObject["type"]?.stringValue,
-                      let commands = actionObject["command"]?.arrayValue?.compactMap({ $0.stringValue }),
-                      let itemId = object["id"]?.stringValue else {
-                    continue
-                }
-
-                var actionPayload: [String: JSONValue] = [
-                    "type": .string(actionType),
-                    "command": .array(commands.map(JSONValue.string))
-                ]
-                if let timeoutMs = actionObject["timeout_ms"]?.numberValue {
-                    actionPayload["timeoutMs"] = .number(timeoutMs)
-                }
-                if let user = actionObject["user"]?.stringValue {
-                    actionPayload["user"] = .string(user)
-                }
-                if let workingDirectory = actionObject["working_directory"]?.stringValue {
-                    actionPayload["workingDirectory"] = .string(workingDirectory)
-                }
-                if let env = actionObject["env"]?.objectValue {
-                    let mappedEnv = env.compactMapValues { value in value.stringValue.map(JSONValue.string) }
-                    actionPayload["env"] = .object(mappedEnv)
-                }
-
-                let inputValue: JSONValue = .object(["action": .object(actionPayload)])
-                let inputString = try jsonString(from: inputValue)
+                      let itemId = object["id"]?.stringValue else { continue }
+                let inputValue: JSONValue = .object(["action": object["action"]!])
+                let inputString = try openAIJSONStringify(inputValue)
                 let metadata = openAIProviderMetadata(["itemId": .string(itemId)])
 
-                content.append(.toolCall(LanguageModelV3ToolCall(
+                content.append(.toolCall(LanguageModelV4ToolCall(
                     toolCallId: toolCallId,
                     toolName: toolNameMapping.toCustomToolName("local_shell"),
                     input: inputString,
@@ -1427,15 +1427,20 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         return MappedResponse(content: content, logprobs: logprobs, hasFunctionCall: hasFunctionCall)
     }
 
+    private func requestsLogprobs(_ options: LanguageModelV4CallOptions) -> Bool {
+        let value = options.providerOptions?[providerOptionsName]?["logprobs"]
+        return value == .bool(true) || value?.numberValue != nil
+    }
+
     private func makeProviderMetadata(
-        responseId: String?,
+        responseId: JSONValue?,
         logprobs: [JSONValue],
         serviceTier: String?,
         reasoningContext: String?
-    ) -> SharedV3ProviderMetadata? {
+    ) -> SharedV4ProviderMetadata {
         var inner: [String: JSONValue] = [:]
         if let responseId {
-            inner["responseId"] = .string(responseId)
+            inner["responseId"] = responseId
         }
         if !logprobs.isEmpty {
             inner["logprobs"] = .array(logprobs)
@@ -1446,47 +1451,11 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         if let reasoningContext {
             inner["reasoningContext"] = .string(reasoningContext)
         }
-        return inner.isEmpty ? nil : [providerOptionsName: inner]
+        return [providerOptionsName: inner]
     }
 
     private func nextSourceId() -> String {
         config.generateId?() ?? generateID()
-    }
-
-    private func jsonString(from value: JSONValue) throws -> String {
-        let data = try JSONEncoder().encode(value)
-        guard let string = String(data: data, encoding: .utf8) else {
-            throw UnsupportedFunctionalityError(functionality: "Unable to encode JSON value")
-        }
-        return string
-    }
-
-    private func makeUsage(from object: [String: JSONValue]) -> LanguageModelV3Usage {
-        let inputTokens = object["input_tokens"]?.intValue
-        let outputTokens = object["output_tokens"]?.intValue
-
-        guard let inputTokens, let outputTokens else {
-            return LanguageModelV3Usage(raw: .object(object))
-        }
-
-        let cachedTokens = object["input_tokens_details"]?.objectValue?["cached_tokens"]?.intValue ?? 0
-        let cacheWriteTokens = object["input_tokens_details"]?.objectValue?["cache_write_tokens"]?.intValue
-        let reasoningTokens = object["output_tokens_details"]?.objectValue?["reasoning_tokens"]?.intValue ?? 0
-
-        return LanguageModelV3Usage(
-            inputTokens: .init(
-                total: inputTokens,
-                noCache: inputTokens - cachedTokens - (cacheWriteTokens ?? 0),
-                cacheRead: cachedTokens,
-                cacheWrite: cacheWriteTokens
-            ),
-            outputTokens: .init(
-                total: outputTokens,
-                text: outputTokens - reasoningTokens,
-                reasoning: reasoningTokens
-            ),
-            raw: .object(object)
-        )
     }
 
     // MARK: - Streaming helpers
@@ -1497,6 +1466,9 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         let providerExecuted: Bool
         let codeInterpreter: CodeInterpreterState?
         var applyPatch: ApplyPatchState?
+        var suppressInputStreaming = false
+        var bufferedInputDeltas: [String] = []
+        var asyncValue: JSONValue? = nil
     }
 
     private struct CodeInterpreterState {
@@ -1508,25 +1480,49 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         var endEmitted: Bool
     }
 
-    private enum ReasoningSummaryPartStatus: Sendable {
-        case active
-        case canConclude
-        case concluded
-    }
+    private final class IndexMap<Value>: ExpressibleByDictionaryLiteral {
+        private var values: [Double: Value] = [:]
+        private var creation: [Double] = []
+        private var known: Set<Double> = []
 
+        init(dictionaryLiteral elements: (Double, Value)...) {
+            for (index, value) in elements { self[index] = value }
+        }
+        subscript(index: Double) -> Value? {
+            get { values[index] }
+            set {
+                if known.insert(index).inserted { creation.append(index) }
+                values[index] = newValue
+            }
+        }
+        var count: Int { values.count }
+        var ordered: [(Double, Value)] {
+            var indices: [Double] = []
+            var others: [Double] = []
+            for key in creation where values[key] != nil {
+                // ECMAScript ranks array indices below UInt32.max before other keys.
+                if key >= 0 && key < Double(UInt32.max) && key.rounded(.towardZero) == key {
+                    indices.append(key)
+                } else {
+                    others.append(key)
+                }
+            }
+            return (indices.sorted() + others).map { ($0, values[$0]!) }
+        }
+    }
+    private enum SummaryStatus: Sendable { case active, canConclude, concluded }
     private struct ReasoningState {
         var encryptedContent: String?
-        var summaryParts: [Int: ReasoningSummaryPartStatus]
+        let summaryParts: IndexMap<SummaryStatus>
     }
 
     private struct ResponseMetadata {
         let id: String
         let modelId: String?
         let timestamp: Date?
-        let serviceTier: String?
     }
 
-    private func openAIProviderMetadata(_ items: [String: JSONValue]) -> SharedV3ProviderMetadata {
+    private func openAIProviderMetadata(_ items: [String: JSONValue]) -> SharedV4ProviderMetadata {
         var filtered: [String: JSONValue] = [:]
         for (key, value) in items {
             filtered[key] = value
@@ -1534,76 +1530,68 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         return [providerOptionsName: filtered]
     }
 
-    private func filterOpenAIResponsesAnnotation(_ annotation: JSONValue) -> JSONValue? {
-        guard let object = annotation.objectValue,
-              let type = object["type"]?.stringValue else {
-            return nil
+    private func annotationSource(_ annotation: JSONValue, id: String) -> LanguageModelV4Source {
+        let value = annotation.objectValue!
+        let type = value["type"]!.stringValue!
+        if type == "url_citation" {
+            return .url(id: id, url: value["url"]!.stringValue!, title: value["title"]!.stringValue!, providerMetadata: nil)
         }
+        let fileId = value["file_id"]!.stringValue!
+        let filename = type == "file_path" ? fileId : value["filename"]!.stringValue!
+        var metadata: [String: JSONValue] = ["type": .string(type), "fileId": .string(fileId)]
+        if type == "container_file_citation" { metadata["containerId"] = value["container_id"] }
+        else { metadata["index"] = value["index"] }
+        return .document(id: id, mediaType: type == "file_path" ? "application/octet-stream" : "text/plain",
+                         title: filename, filename: filename, providerMetadata: openAIProviderMetadata(metadata))
+    }
 
-        switch type {
-        case "url_citation":
-            guard let url = object["url"]?.stringValue,
-                  let title = object["title"]?.stringValue,
-                  let startIndex = object["start_index"], startIndex != .null,
-                  let endIndex = object["end_index"], endIndex != .null else {
-                return nil
-            }
-
-            return .object([
-                "type": .string("url_citation"),
-                "start_index": startIndex,
-                "end_index": endIndex,
-                "url": .string(url),
-                "title": .string(title)
-            ])
-
-        case "file_citation":
-            guard let fileId = object["file_id"]?.stringValue,
-                  let filename = object["filename"]?.stringValue,
-                  let index = object["index"], index != .null else {
-                return nil
-            }
-
-            return .object([
-                "type": .string("file_citation"),
-                "file_id": .string(fileId),
-                "filename": .string(filename),
-                "index": index
-            ])
-
-        case "container_file_citation":
-            guard let containerId = object["container_id"]?.stringValue,
-                  let fileId = object["file_id"]?.stringValue,
-                  let filename = object["filename"]?.stringValue,
-                  let startIndex = object["start_index"], startIndex != .null,
-                  let endIndex = object["end_index"], endIndex != .null else {
-                return nil
-            }
-
-            return .object([
-                "type": .string("container_file_citation"),
-                "container_id": .string(containerId),
-                "file_id": .string(fileId),
-                "filename": .string(filename),
-                "start_index": startIndex,
-                "end_index": endIndex
-            ])
-
-        case "file_path":
-            guard let fileId = object["file_id"]?.stringValue,
-                  let index = object["index"], index != .null else {
-                return nil
-            }
-
-            return .object([
-                "type": .string("file_path"),
-                "file_id": .string(fileId),
-                "index": index
-            ])
-
-        default:
-            return nil
+    private func citations(_ annotations: [JSONValue]) -> [LanguageModelV4Citation] {
+        let values = annotations.compactMap { annotation -> LanguageModelV4Citation? in
+            let value = annotation.objectValue!
+            let type = value["type"]!.stringValue!
+            guard type != "file_path" else { return nil }
+            let id = value[type == "url_citation" ? "url" : "file_id"]!.stringValue!
+            return LanguageModelV4Citation(source: annotationSource(annotation, id: id),
+                                          startIndex: value["start_index"]?.numberValue, endIndex: value["end_index"]?.numberValue)
         }
+        return values
+    }
+
+    private final class SourceState {
+        var hasWebSearchActionSources = false
+        var hasFileSearchResults = false
+        var retrievedFileIds: Set<Data> = []
+        var fallbackAnnotations: [JSONValue] = []
+
+        func usesFallback(_ annotation: JSONValue) -> Bool {
+            let type = annotation.objectValue!["type"]
+            return !(type == .string("url_citation") && hasWebSearchActionSources)
+                && !(type == .string("file_citation") && hasFileSearchResults)
+        }
+    }
+
+    private func webSources(_ action: JSONValue?, state: SourceState) -> [LanguageModelV4Source] {
+        guard let action = action?.objectValue, action["type"] == .string("search"), let sources = action["sources"]?.arrayValue else { return [] }
+        return sources.compactMap { source in
+            guard let value = source.objectValue, value["type"] == .string("url") else { return nil }
+            state.hasWebSearchActionSources = true
+            return .url(id: nextSourceId(), url: value["url"]!.stringValue!, title: nil, providerMetadata: nil)
+        }
+    }
+
+    private func fileSources(_ results: JSONValue?, state: SourceState) -> [LanguageModelV4Source] {
+        guard let results = results?.arrayValue else { return [] }
+        if !results.isEmpty { state.hasFileSearchResults = true }
+        var sources: [LanguageModelV4Source] = []
+        for result in results {
+            let value = result.objectValue!
+            let id = value["file_id"]!.stringValue!
+            guard state.retrievedFileIds.insert(Data(id.utf8)).inserted else { continue }
+            let filename = value["filename"]!.stringValue!
+            sources.append(.document(id: nextSourceId(), mediaType: "text/plain", title: filename, filename: filename,
+                providerMetadata: openAIProviderMetadata(["type": .string("file_search"), "fileId": .string(id)])))
+        }
+        return sources
     }
 
     private func mapWebSearchOutput(_ action: JSONValue?) -> JSONValue? {
@@ -1626,6 +1614,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             if let query = actionObject["query"]?.stringValue {
                 mappedAction["query"] = .string(query)
             }
+            if let queries = actionObject["queries"], queries != .null { mappedAction["queries"] = queries }
 
             var result: [String: JSONValue] = [
                 "action": .object(mappedAction)
@@ -1637,29 +1626,15 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             return .object(result)
 
         case "open_page":
-            let urlValue = actionObject["url"] ?? .null
-            guard urlValue == .null || urlValue.stringValue != nil else { return nil }
-            return .object([
-                "action": .object([
-                    "type": .string("openPage"),
-                    "url": urlValue
-                ])
-            ])
+            var value: [String: JSONValue] = ["type": .string("openPage")]
+            value["url"] = actionObject["url"]
+            return .object(["action": .object(value)])
 
         case "find_in_page":
-            let urlValue = actionObject["url"] ?? .null
-            let patternValue = actionObject["pattern"] ?? .null
-            guard (urlValue == .null || urlValue.stringValue != nil),
-                  (patternValue == .null || patternValue.stringValue != nil) else {
-                return nil
-            }
-            return .object([
-                "action": .object([
-                    "type": .string("findInPage"),
-                    "url": urlValue,
-                    "pattern": patternValue
-                ])
-            ])
+            var value: [String: JSONValue] = ["type": .string("findInPage")]
+            value["url"] = actionObject["url"]
+            value["pattern"] = actionObject["pattern"]
+            return .object(["action": .object(value)])
 
         default:
             return nil
@@ -1669,14 +1644,16 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
     private func handleOutputItemAdded(
         _ chunk: [String: JSONValue],
         webSearchToolName: String,
-        toolNameMapping: OpenAIToolNameMapping,
+        toolNameMapping: ToolNameMapping,
+        functionTools: [LanguageModelV4FunctionTool],
         ongoingAnnotations: inout [JSONValue],
         activeMessagePhase: inout String?,
-        ongoingToolCalls: inout [Int: ToolCallState],
-        activeReasoning: inout [String: ReasoningState],
-        continuation: AsyncThrowingStream<LanguageModelV3StreamPart, Error>.Continuation
+        activeOutputItemIds: IndexMap<String>,
+        ongoingToolCalls: IndexMap<ToolCallState>,
+        activeReasoning: inout [Data: ReasoningState],
+        continuation: AsyncThrowingStream<LanguageModelV4StreamPart, Error>.Continuation
     ) throws {
-        guard let outputIndex = chunk["output_index"]?.intValue,
+        guard let outputIndex = chunk["output_index"]?.numberValue,
               let item = chunk["item"]?.objectValue,
               let type = item["type"]?.stringValue else {
             return
@@ -1686,21 +1663,12 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         case "function_call":
             guard let callId = item["call_id"]?.stringValue,
                   let name = item["name"]?.stringValue else { return }
+            let suppressed = OpenAIParallelCalls.isWrapper(name, tools: functionTools)
             ongoingToolCalls[outputIndex] = ToolCallState(
-                toolName: name,
-                toolCallId: callId,
-                providerExecuted: false,
-                codeInterpreter: nil,
-                applyPatch: nil
+                toolName: name, toolCallId: callId, providerExecuted: false, codeInterpreter: nil, applyPatch: nil,
+                suppressInputStreaming: suppressed, asyncValue: item["async"]
             )
-            continuation.yield(.toolInputStart(
-                id: callId,
-                toolName: name,
-                providerMetadata: nil,
-                providerExecuted: nil,
-                dynamic: nil,
-                title: nil
-            ))
+            if !suppressed { continuation.yield(.toolInputStart(id: callId, toolName: name, providerMetadata: nil, providerExecuted: nil, dynamic: nil, title: nil)) }
         case "custom_tool_call":
             guard let callId = item["call_id"]?.stringValue,
                   let providerToolName = item["name"]?.stringValue else { return }
@@ -1710,7 +1678,8 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 toolCallId: callId,
                 providerExecuted: false,
                 codeInterpreter: nil,
-                applyPatch: nil
+                applyPatch: nil,
+                asyncValue: item["async"]
             )
             continuation.yield(.toolInputStart(
                 id: callId,
@@ -1718,7 +1687,8 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 providerMetadata: nil,
                 providerExecuted: nil,
                 dynamic: nil,
-                title: nil
+                title: nil,
+                inputEncoding: .text
             ))
         case "web_search_call":
             guard let callId = item["id"]?.stringValue else { return }
@@ -1738,7 +1708,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 title: nil
             ))
             continuation.yield(.toolInputEnd(id: callId, providerMetadata: nil))
-            continuation.yield(.toolCall(LanguageModelV3ToolCall(
+            continuation.yield(.toolCall(LanguageModelV4ToolCall(
                 toolCallId: callId,
                 toolName: webSearchToolName,
                 input: "{}",
@@ -1746,12 +1716,12 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 providerMetadata: nil
             )))
         case "computer_call":
-            guard let callId = item["id"]?.stringValue else { return }
-            let toolName = toolNameMapping.toCustomToolName("computer_use")
+            guard let callId = item["call_id"]?.stringValue ?? item["id"]?.stringValue else { return }
+            let toolName = toolNameMapping.toCustomToolName("computer")
             ongoingToolCalls[outputIndex] = ToolCallState(
                 toolName: toolName,
                 toolCallId: callId,
-                providerExecuted: true,
+                providerExecuted: false,
                 codeInterpreter: nil,
                 applyPatch: nil
             )
@@ -1759,7 +1729,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 id: callId,
                 toolName: toolName,
                 providerMetadata: nil,
-                providerExecuted: true,
+                providerExecuted: nil,
                 dynamic: nil,
                 title: nil
             ))
@@ -1816,13 +1786,13 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                         "path": .string(path)
                     ])
                 ])
-                let inputString = try jsonString(from: inputValue)
+                let inputString = try openAIJSONStringify(inputValue)
                 continuation.yield(.toolInputDelta(id: callId, delta: inputString, providerMetadata: nil))
                 continuation.yield(.toolInputEnd(id: callId, providerMetadata: nil))
             } else {
-                let escapedCallId = escapeJSONString(callId)
-                let escapedOperationType = escapeJSONString(operationType)
-                let escapedPath = escapeJSONString(path)
+                let escapedCallId = try escapeJSONDelta(callId)
+                let escapedOperationType = try escapeJSONDelta(operationType)
+                let escapedPath = try escapeJSONDelta(path)
                 let prefix = "{\"callId\":\"\(escapedCallId)\",\"operation\":{\"type\":\"\(escapedOperationType)\",\"path\":\"\(escapedPath)\",\"diff\":\""
                 continuation.yield(.toolInputDelta(id: callId, delta: prefix, providerMetadata: nil))
             }
@@ -1838,7 +1808,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             )
         case "file_search_call":
             guard let callId = item["id"]?.stringValue else { return }
-            continuation.yield(.toolCall(LanguageModelV3ToolCall(
+            continuation.yield(.toolCall(LanguageModelV4ToolCall(
                 toolCallId: callId,
                 toolName: toolNameMapping.toCustomToolName("file_search"),
                 input: "{}",
@@ -1847,7 +1817,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             )))
         case "image_generation_call":
             guard let callId = item["id"]?.stringValue else { return }
-            continuation.yield(.toolCall(LanguageModelV3ToolCall(
+            continuation.yield(.toolCall(LanguageModelV4ToolCall(
                 toolCallId: callId,
                 toolName: toolNameMapping.toCustomToolName("image_generation"),
                 input: "{}",
@@ -1880,6 +1850,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             break
         case "message":
             guard let id = item["id"]?.stringValue else { return }
+            activeOutputItemIds[outputIndex] = id
             ongoingAnnotations.removeAll(keepingCapacity: true)
             activeMessagePhase = item["phase"]?.stringValue
             var metadataItems: [String: JSONValue] = ["itemId": .string(id)]
@@ -1891,7 +1862,8 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         case "reasoning":
             guard let id = item["id"]?.stringValue else { return }
             let encrypted = item["encrypted_content"]?.stringValue
-            activeReasoning[id] = ReasoningState(encryptedContent: encrypted, summaryParts: [0: .active])
+            activeOutputItemIds[outputIndex] = id
+            activeReasoning[Data(id.utf8)] = ReasoningState(encryptedContent: encrypted, summaryParts: [0: .active])
             let metadata = openAIProviderMetadata([
                 "itemId": .string(id),
                 "reasoningEncryptedContent": encrypted.map(JSONValue.string) ?? .null
@@ -1905,19 +1877,22 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
     private func handleOutputItemDone(
         _ chunk: [String: JSONValue],
         webSearchToolName: String,
-        toolNameMapping: OpenAIToolNameMapping,
+        toolNameMapping: ToolNameMapping,
+        functionTools: [LanguageModelV4FunctionTool],
         ongoingAnnotations: inout [JSONValue],
         activeMessagePhase: inout String?,
-        approvalRequestIdToToolCallIdFromPrompt: [String: String],
-        approvalRequestIdToDummyToolCallIdFromStream: inout [String: String],
+        activeOutputItemIds: IndexMap<String>,
+        approvalRequestIdToToolCallIdFromPrompt: [Data: String],
+        approvalRequestIdToDummyToolCallIdFromStream: inout [Data: String],
         hostedToolSearchCallIds: inout [String],
-        ongoingToolCalls: inout [Int: ToolCallState],
-        activeReasoning: inout [String: ReasoningState],
+        ongoingToolCalls: IndexMap<ToolCallState>,
+        activeReasoning: inout [Data: ReasoningState],
         isShellProviderExecuted: Bool,
+        sourceState: SourceState,
         hasFunctionCall: inout Bool,
-        continuation: AsyncThrowingStream<LanguageModelV3StreamPart, Error>.Continuation
-    ) throws {
-        guard let outputIndex = chunk["output_index"]?.intValue,
+        continuation: AsyncThrowingStream<LanguageModelV4StreamPart, Error>.Continuation
+    ) async throws {
+        guard let outputIndex = chunk["output_index"]?.numberValue,
               let item = chunk["item"]?.objectValue,
               let type = item["type"]?.stringValue else {
             return
@@ -1929,31 +1904,53 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                   let name = item["name"]?.stringValue,
                   let arguments = item["arguments"]?.stringValue else { return }
             hasFunctionCall = true
+            let state = ongoingToolCalls[outputIndex]
             ongoingToolCalls[outputIndex] = nil
-            continuation.yield(.toolInputEnd(id: callId, providerMetadata: nil))
-            let metadata = openAIProviderMetadata([
-                "itemId": item["id"]?.stringValue.map(JSONValue.string) ?? .null
-            ])
-            continuation.yield(.toolCall(LanguageModelV3ToolCall(
-                toolCallId: callId,
-                toolName: name,
-                input: arguments,
-                providerExecuted: nil,
-                providerMetadata: metadata
-            )))
+            let suppressed = state?.suppressInputStreaming ?? OpenAIParallelCalls.isWrapper(name, tools: functionTools)
+            var metadata: [String: JSONValue] = ["itemId": item["id"]!]
+            let asyncValue = item["async"].flatMap { $0 == .null ? nil : $0 } ?? state?.asyncValue.flatMap { $0 == .null ? nil : $0 }
+            if let asyncValue { metadata["async"] = asyncValue }
+            if let namespace = item["namespace"], namespace != .null { metadata["namespace"] = namespace }
+            metadata["caller"] = callerMetadata(item["caller"])
+            let call = LanguageModelV4ToolCall(toolCallId: callId, toolName: name, input: arguments, providerMetadata: openAIProviderMetadata(metadata))
+            if suppressed, let expanded = try await OpenAIParallelCalls.expand(call, itemId: item["id"]!.stringValue!, tools: functionTools, namespace: providerOptionsName) {
+                for child in expanded {
+                    continuation.yield(.toolInputStart(id: child.toolCallId, toolName: child.toolName, providerMetadata: nil, providerExecuted: nil, dynamic: nil, title: nil))
+                    continuation.yield(.toolInputDelta(id: child.toolCallId, delta: child.input, providerMetadata: nil))
+                    continuation.yield(.toolInputEnd(id: child.toolCallId, providerMetadata: nil))
+                    continuation.yield(.toolCall(child))
+                }
+            } else {
+                if suppressed {
+                    continuation.yield(.toolInputStart(id: callId, toolName: name, providerMetadata: nil, providerExecuted: nil, dynamic: nil, title: nil))
+                    let deltas = state?.bufferedInputDeltas ?? []
+                    if !deltas.isEmpty {
+                        for delta in deltas { continuation.yield(.toolInputDelta(id: callId, delta: delta, providerMetadata: nil)) }
+                    } else if !arguments.isEmpty { continuation.yield(.toolInputDelta(id: callId, delta: arguments, providerMetadata: nil)) }
+                }
+                let endMetadata = item["namespace"].flatMap { $0 == .null ? nil : openAIProviderMetadata(["namespace": $0]) }
+                continuation.yield(.toolInputEnd(id: callId, providerMetadata: endMetadata))
+                continuation.yield(.toolCall(call))
+            }
+        case "program":
+            continuation.yield(.toolCall(try programCall(item, toolNameMapping: toolNameMapping)))
+        case "program_output":
+            continuation.yield(.toolResult(programResult(item, toolNameMapping: toolNameMapping)))
         case "custom_tool_call":
             guard let callId = item["call_id"]?.stringValue,
                   let providerToolName = item["name"]?.stringValue,
                   let rawInput = item["input"]?.stringValue else { return }
             hasFunctionCall = true
+            let ongoing = ongoingToolCalls[outputIndex]
             ongoingToolCalls[outputIndex] = nil
             continuation.yield(.toolInputEnd(id: callId, providerMetadata: nil))
-            let metadata = openAIProviderMetadata([
-                "itemId": item["id"]?.stringValue.map(JSONValue.string) ?? .null
-            ])
+            var values: [String: JSONValue] = ["itemId": item["id"] ?? .null]
+            let asyncValue = item["async"].flatMap { $0 == .null ? nil : $0 } ?? ongoing?.asyncValue.flatMap { $0 == .null ? nil : $0 }
+            if let asyncValue { values["async"] = asyncValue }
+            let metadata = openAIProviderMetadata(values)
             let toolName = toolNameMapping.toCustomToolName(providerToolName)
-            let input = try jsonString(from: .string(rawInput))
-            continuation.yield(.toolCall(LanguageModelV3ToolCall(
+            let input = try openAIJSONStringify(.string(rawInput))
+            continuation.yield(.toolCall(LanguageModelV4ToolCall(
                 toolCallId: callId,
                 toolName: toolName,
                 input: input,
@@ -1963,15 +1960,17 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         case "web_search_call":
             guard let callId = item["id"]?.stringValue,
                   let mappedOutput = mapWebSearchOutput(item["action"]) else { return }
+            let isError = item["status"] == .string("failed") || item["status"] == .string("incomplete")
             ongoingToolCalls[outputIndex] = nil
-            continuation.yield(.toolResult(LanguageModelV3ToolResult(
+            continuation.yield(.toolResult(LanguageModelV4ToolResult(
                 toolCallId: callId,
                 toolName: webSearchToolName,
-                result: mappedOutput,
-                isError: nil,
+                result: isError ? .object(["status": item["status"]!]) : mappedOutput,
+                isError: isError ? true : nil,
                 preliminary: nil,
                 providerMetadata: nil
             )))
+            for source in webSources(item["action"], state: sourceState) { continuation.yield(.source(source)) }
         case "mcp_call":
             guard let itemId = item["id"]?.stringValue,
                   let name = item["name"]?.stringValue,
@@ -1982,15 +1981,15 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             let approvalRequestId = item["approval_request_id"]?.stringValue
             let aliasedToolCallId: String
             if let approvalRequestId {
-                aliasedToolCallId = approvalRequestIdToDummyToolCallIdFromStream[approvalRequestId]
-                    ?? approvalRequestIdToToolCallIdFromPrompt[approvalRequestId]
+                aliasedToolCallId = approvalRequestIdToDummyToolCallIdFromStream[Data(approvalRequestId.utf8)]
+                    ?? approvalRequestIdToToolCallIdFromPrompt[Data(approvalRequestId.utf8)]
                     ?? itemId
             } else {
                 aliasedToolCallId = itemId
             }
 
             let toolName = "mcp.\(name)"
-            continuation.yield(.toolCall(LanguageModelV3ToolCall(
+            continuation.yield(.toolCall(LanguageModelV4ToolCall(
                 toolCallId: aliasedToolCallId,
                 toolName: toolName,
                 input: arguments,
@@ -2013,7 +2012,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             }
 
             let metadata = openAIProviderMetadata(["itemId": .string(itemId)])
-            continuation.yield(.toolResult(LanguageModelV3ToolResult(
+            continuation.yield(.toolResult(LanguageModelV4ToolResult(
                 toolCallId: aliasedToolCallId,
                 toolName: toolName,
                 result: .object(resultPayload),
@@ -2032,10 +2031,10 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
 
             let approvalRequestId = item["approval_request_id"]?.stringValue ?? itemId
             let dummyToolCallId = config.generateId?() ?? generateID()
-            approvalRequestIdToDummyToolCallIdFromStream[approvalRequestId] = dummyToolCallId
+            approvalRequestIdToDummyToolCallIdFromStream[Data(approvalRequestId.utf8)] = dummyToolCallId
 
             let toolName = "mcp.\(name)"
-            continuation.yield(.toolCall(LanguageModelV3ToolCall(
+            continuation.yield(.toolCall(LanguageModelV4ToolCall(
                 toolCallId: dummyToolCallId,
                 toolName: toolName,
                 input: arguments,
@@ -2043,17 +2042,28 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 dynamic: true,
                 providerMetadata: nil
             )))
-            continuation.yield(.toolApprovalRequest(LanguageModelV3ToolApprovalRequest(
+            continuation.yield(.toolApprovalRequest(LanguageModelV4ToolApprovalRequest(
                 approvalId: approvalRequestId,
                 toolCallId: dummyToolCallId,
                 providerMetadata: nil
             )))
         case "computer_call":
-            guard let callId = item["id"]?.stringValue else { return }
             ongoingToolCalls[outputIndex] = nil
+            if let callId = item["call_id"]?.stringValue {
+                hasFunctionCall = true
+                let input = try openAIJSONStringify(mapOpenAIComputerCallInput(item))
+                continuation.yield(.toolInputDelta(id: callId, delta: input, providerMetadata: nil))
+                continuation.yield(.toolInputEnd(id: callId, providerMetadata: nil))
+                continuation.yield(.toolCall(LanguageModelV4ToolCall(
+                    toolCallId: callId, toolName: toolNameMapping.toCustomToolName("computer"), input: input,
+                    providerMetadata: openAIProviderMetadata(["itemId": item["id"]!])
+                )))
+                return
+            }
+            guard let callId = item["id"]?.stringValue else { return }
             continuation.yield(.toolInputEnd(id: callId, providerMetadata: nil))
             let toolName = toolNameMapping.toCustomToolName("computer_use")
-            continuation.yield(.toolCall(LanguageModelV3ToolCall(
+            continuation.yield(.toolCall(LanguageModelV4ToolCall(
                 toolCallId: callId,
                 toolName: toolName,
                 input: "",
@@ -2065,7 +2075,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 "type": .string("computer_use_tool_result"),
                 "status": .string(status)
             ])
-            continuation.yield(.toolResult(LanguageModelV3ToolResult(
+            continuation.yield(.toolResult(LanguageModelV4ToolResult(
                 toolCallId: callId,
                 toolName: toolName,
                 result: resultValue,
@@ -2098,7 +2108,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 "queries": .array(queries.map(JSONValue.string)),
                 "results": resultsArray.map(JSONValue.array) ?? .null
             ])
-            continuation.yield(.toolResult(LanguageModelV3ToolResult(
+            continuation.yield(.toolResult(LanguageModelV4ToolResult(
                 toolCallId: callId,
                 toolName: toolNameMapping.toCustomToolName("file_search"),
                 result: resultValue,
@@ -2106,6 +2116,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 preliminary: nil,
                 providerMetadata: nil
             )))
+            for source in fileSources(item["results"], state: sourceState) { continuation.yield(.source(source)) }
         case "code_interpreter_call":
             guard let callId = item["id"]?.stringValue else { return }
             ongoingToolCalls[outputIndex] = nil
@@ -2114,7 +2125,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 resultPayload["outputs"] = outputs
             }
             let resultValue: JSONValue = .object(resultPayload)
-            continuation.yield(.toolResult(LanguageModelV3ToolResult(
+            continuation.yield(.toolResult(LanguageModelV4ToolResult(
                 toolCallId: callId,
                 toolName: toolNameMapping.toCustomToolName("code_interpreter"),
                 result: resultValue,
@@ -2126,7 +2137,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             guard let callId = item["id"]?.stringValue,
                   let resultString = item["result"]?.stringValue else { return }
             let resultValue: JSONValue = .object(["result": .string(resultString)])
-            continuation.yield(.toolResult(LanguageModelV3ToolResult(
+            continuation.yield(.toolResult(LanguageModelV4ToolResult(
                 toolCallId: callId,
                 toolName: toolNameMapping.toCustomToolName("image_generation"),
                 result: resultValue,
@@ -2152,14 +2163,12 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 ))
             }
             continuation.yield(.toolInputEnd(id: toolCallId, providerMetadata: nil))
-            let inputValue: JSONValue = .object([
-                "arguments": item["arguments"] ?? .null,
-                "call_id": isHosted ? .null : .string(toolCallId)
-            ])
-            continuation.yield(.toolCall(LanguageModelV3ToolCall(
+            var inputValue: [String: JSONValue] = ["call_id": isHosted ? .null : .string(toolCallId)]
+            inputValue["arguments"] = item["arguments"]
+            continuation.yield(.toolCall(LanguageModelV4ToolCall(
                 toolCallId: toolCallId,
                 toolName: state.toolName,
-                input: try jsonString(from: inputValue),
+                input: try openAIJSONStringify(.object(inputValue)),
                 providerExecuted: isHosted ? true : nil,
                 providerMetadata: openAIProviderMetadata(["itemId": .string(itemId)])
             )))
@@ -2169,7 +2178,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             let toolCallId = item["call_id"]?.stringValue
                 ?? (hostedToolSearchCallIds.isEmpty ? nil : hostedToolSearchCallIds.removeFirst())
                 ?? itemId
-            continuation.yield(.toolResult(LanguageModelV3ToolResult(
+            continuation.yield(.toolResult(LanguageModelV4ToolResult(
                 toolCallId: toolCallId,
                 toolName: toolNameMapping.toCustomToolName("tool_search"),
                 result: .object([
@@ -2192,7 +2201,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                operationType != "delete_file" {
                 if applyPatch.hasDiff == false,
                    let diff = operation.objectValue?["diff"]?.stringValue {
-                    continuation.yield(.toolInputDelta(id: state.toolCallId, delta: escapeJSONString(diff), providerMetadata: nil))
+                    continuation.yield(.toolInputDelta(id: state.toolCallId, delta: try escapeJSONDelta(diff), providerMetadata: nil))
                     applyPatch.hasDiff = true
                 }
 
@@ -2204,13 +2213,14 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             }
 
             if status == "completed" {
+                hasFunctionCall = true
                 let inputValue: JSONValue = .object([
                     "callId": .string(callId),
                     "operation": operation
                 ])
-                let inputString = try jsonString(from: inputValue)
+                let inputString = try openAIJSONStringify(inputValue)
                 let metadata = openAIProviderMetadata(["itemId": .string(itemId)])
-                continuation.yield(.toolCall(LanguageModelV3ToolCall(
+                continuation.yield(.toolCall(LanguageModelV4ToolCall(
                     toolCallId: callId,
                     toolName: toolNameMapping.toCustomToolName("apply_patch"),
                     input: inputString,
@@ -2231,9 +2241,9 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     "commands": .array(commands.map(JSONValue.string))
                 ])
             ])
-            let inputString = try jsonString(from: inputValue)
+            let inputString = try openAIJSONStringify(inputValue)
             let metadata = openAIProviderMetadata(["itemId": .string(itemId)])
-            continuation.yield(.toolCall(LanguageModelV3ToolCall(
+            continuation.yield(.toolCall(LanguageModelV4ToolCall(
                 toolCallId: callId,
                 toolName: toolNameMapping.toCustomToolName("shell"),
                 input: inputString,
@@ -2281,7 +2291,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             let resultValue: JSONValue = .object([
                 "output": .array(mappedOutput)
             ])
-            continuation.yield(.toolResult(LanguageModelV3ToolResult(
+            continuation.yield(.toolResult(LanguageModelV4ToolResult(
                 toolCallId: callId,
                 toolName: toolNameMapping.toCustomToolName("shell"),
                 result: resultValue,
@@ -2314,9 +2324,9 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 actionPayload["env"] = .object(mappedEnv)
             }
             let inputValue: JSONValue = .object(["action": .object(actionPayload)])
-            let inputString = try jsonString(from: inputValue)
+            let inputString = try openAIJSONStringify(inputValue)
             let metadata = openAIProviderMetadata(["itemId": .string(itemId)])
-            continuation.yield(.toolCall(LanguageModelV3ToolCall(
+            continuation.yield(.toolCall(LanguageModelV4ToolCall(
                 toolCallId: callId,
                 toolName: toolNameMapping.toCustomToolName("local_shell"),
                 input: inputString,
@@ -2324,7 +2334,8 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 providerMetadata: metadata
             )))
         case "message":
-            if let id = item["id"]?.stringValue {
+            if let wireId = item["id"]?.stringValue {
+                let id = resolveOutputItemId(wireId, outputIndex: outputIndex, activeOutputItemIds: activeOutputItemIds)
                 var metadataItems: [String: JSONValue] = ["itemId": .string(id)]
                 let phase = item["phase"]?.stringValue ?? activeMessagePhase
                 activeMessagePhase = nil
@@ -2335,21 +2346,23 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                     metadataItems["annotations"] = .array(ongoingAnnotations)
                 }
                 let metadata = openAIProviderMetadata(metadataItems)
-                continuation.yield(.textEnd(id: id, providerMetadata: metadata))
+                continuation.yield(.textEnd(id: id, providerMetadata: metadata, citations: citations(ongoingAnnotations)))
             }
+            activeOutputItemIds[outputIndex] = nil
         case "reasoning":
-            guard let id = item["id"]?.stringValue,
-                  let state = activeReasoning[id] else { return }
+            let id = resolveOutputItemId(item["id"]!.stringValue!, outputIndex: outputIndex, activeOutputItemIds: activeOutputItemIds)
+            defer { activeOutputItemIds[outputIndex] = nil }
+            guard let state = activeReasoning[Data(id.utf8)] else { return }
             let finalEncryptedContent = item["encrypted_content"]?.stringValue
             let metadata = openAIProviderMetadata([
                 "itemId": .string(id),
                 "reasoningEncryptedContent": finalEncryptedContent.map(JSONValue.string) ?? .null
             ])
-            for (summaryIndex, status) in state.summaryParts {
+            for (summaryIndex, status) in state.summaryParts.ordered {
                 if status == .concluded { continue }
-                continuation.yield(.reasoningEnd(id: "\(id):\(summaryIndex)", providerMetadata: metadata))
+                continuation.yield(.reasoningEnd(id: "\(id):\(jsNumberString(summaryIndex))", providerMetadata: metadata))
             }
-            activeReasoning[id] = nil
+            activeReasoning[Data(id.utf8)] = nil
         case "compaction":
             guard let itemId = item["id"]?.stringValue else { return }
             var metadataItems: [String: JSONValue] = [
@@ -2359,7 +2372,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             if let encryptedContent = item["encrypted_content"]?.stringValue {
                 metadataItems["encryptedContent"] = .string(encryptedContent)
             }
-            continuation.yield(.custom(LanguageModelV3CustomContent(
+            continuation.yield(.custom(LanguageModelV4CustomContent(
                 kind: "openai.compaction",
                 providerMetadata: openAIProviderMetadata(metadataItems)
             )))
@@ -2370,30 +2383,31 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
 
     private func handleFunctionCallArgumentsDelta(
         _ chunk: [String: JSONValue],
-        ongoingToolCalls: inout [Int: ToolCallState],
-        continuation: AsyncThrowingStream<LanguageModelV3StreamPart, Error>.Continuation
+        ongoingToolCalls: IndexMap<ToolCallState>,
+        continuation: AsyncThrowingStream<LanguageModelV4StreamPart, Error>.Continuation
     ) {
-        guard let outputIndex = chunk["output_index"]?.intValue,
+        guard let outputIndex = chunk["output_index"]?.numberValue,
               let delta = chunk["delta"]?.stringValue,
-              let state = ongoingToolCalls[outputIndex] else {
-            return
-        }
-        continuation.yield(.toolInputDelta(id: state.toolCallId, delta: delta, providerMetadata: nil))
+              var state = ongoingToolCalls[outputIndex] else { return }
+        if state.suppressInputStreaming {
+            state.bufferedInputDeltas.append(delta)
+            ongoingToolCalls[outputIndex] = state
+        } else { continuation.yield(.toolInputDelta(id: state.toolCallId, delta: delta, providerMetadata: nil)) }
     }
 
     private func handleApplyPatchCallOperationDiffDelta(
         _ chunk: [String: JSONValue],
-        ongoingToolCalls: inout [Int: ToolCallState],
-        continuation: AsyncThrowingStream<LanguageModelV3StreamPart, Error>.Continuation
-    ) {
-        guard let outputIndex = chunk["output_index"]?.intValue,
+        ongoingToolCalls: IndexMap<ToolCallState>,
+        continuation: AsyncThrowingStream<LanguageModelV4StreamPart, Error>.Continuation
+    ) throws {
+        guard let outputIndex = chunk["output_index"]?.numberValue,
               let delta = chunk["delta"]?.stringValue,
               var state = ongoingToolCalls[outputIndex],
               var applyPatch = state.applyPatch else {
             return
         }
 
-        continuation.yield(.toolInputDelta(id: state.toolCallId, delta: escapeJSONString(delta), providerMetadata: nil))
+        continuation.yield(.toolInputDelta(id: state.toolCallId, delta: try escapeJSONDelta(delta), providerMetadata: nil))
         applyPatch.hasDiff = true
         state.applyPatch = applyPatch
         ongoingToolCalls[outputIndex] = state
@@ -2401,10 +2415,10 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
 
     private func handleApplyPatchCallOperationDiffDone(
         _ chunk: [String: JSONValue],
-        ongoingToolCalls: inout [Int: ToolCallState],
-        continuation: AsyncThrowingStream<LanguageModelV3StreamPart, Error>.Continuation
-    ) {
-        guard let outputIndex = chunk["output_index"]?.intValue,
+        ongoingToolCalls: IndexMap<ToolCallState>,
+        continuation: AsyncThrowingStream<LanguageModelV4StreamPart, Error>.Continuation
+    ) throws {
+        guard let outputIndex = chunk["output_index"]?.numberValue,
               let diff = chunk["diff"]?.stringValue,
               var state = ongoingToolCalls[outputIndex],
               var applyPatch = state.applyPatch,
@@ -2413,7 +2427,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         }
 
         if applyPatch.hasDiff == false {
-            continuation.yield(.toolInputDelta(id: state.toolCallId, delta: escapeJSONString(diff), providerMetadata: nil))
+            continuation.yield(.toolInputDelta(id: state.toolCallId, delta: try escapeJSONDelta(diff), providerMetadata: nil))
             applyPatch.hasDiff = true
         }
 
@@ -2426,15 +2440,15 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
 
     private func handleImageGenerationPartial(
         _ chunk: [String: JSONValue],
-        toolNameMapping: OpenAIToolNameMapping,
-        continuation: AsyncThrowingStream<LanguageModelV3StreamPart, Error>.Continuation
+        toolNameMapping: ToolNameMapping,
+        continuation: AsyncThrowingStream<LanguageModelV4StreamPart, Error>.Continuation
     ) {
         guard let toolCallId = chunk["item_id"]?.stringValue,
               let partial = chunk["partial_image_b64"]?.stringValue else {
             return
         }
         let resultValue: JSONValue = .object(["result": .string(partial)])
-        continuation.yield(.toolResult(LanguageModelV3ToolResult(
+        continuation.yield(.toolResult(LanguageModelV4ToolResult(
             toolCallId: toolCallId,
             toolName: toolNameMapping.toCustomToolName("image_generation"),
             result: resultValue,
@@ -2446,26 +2460,26 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
 
     private func handleCodeInterpreterDelta(
         _ chunk: [String: JSONValue],
-        ongoingToolCalls: inout [Int: ToolCallState],
-        continuation: AsyncThrowingStream<LanguageModelV3StreamPart, Error>.Continuation
-    ) {
-        guard let outputIndex = chunk["output_index"]?.intValue,
+        ongoingToolCalls: IndexMap<ToolCallState>,
+        continuation: AsyncThrowingStream<LanguageModelV4StreamPart, Error>.Continuation
+    ) throws {
+        guard let outputIndex = chunk["output_index"]?.numberValue,
               let delta = chunk["delta"]?.stringValue,
               let state = ongoingToolCalls[outputIndex],
               state.codeInterpreter != nil else {
             return
         }
 
-        let escaped = escapeJSONString(delta)
+        let escaped = try escapeJSONDelta(delta)
         continuation.yield(.toolInputDelta(id: state.toolCallId, delta: escaped, providerMetadata: nil))
     }
 
     private func handleCodeInterpreterDone(
         _ chunk: [String: JSONValue],
-        ongoingToolCalls: inout [Int: ToolCallState],
-        continuation: AsyncThrowingStream<LanguageModelV3StreamPart, Error>.Continuation
+        ongoingToolCalls: IndexMap<ToolCallState>,
+        continuation: AsyncThrowingStream<LanguageModelV4StreamPart, Error>.Continuation
     ) {
-        guard let outputIndex = chunk["output_index"]?.intValue,
+        guard let outputIndex = chunk["output_index"]?.numberValue,
               let state = ongoingToolCalls[outputIndex],
               let interpreter = state.codeInterpreter,
               let code = chunk["code"]?.stringValue else {
@@ -2480,8 +2494,8 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             "containerId": .string(interpreter.containerId)
         ])
         do {
-            let inputString = try jsonString(from: inputValue)
-            continuation.yield(.toolCall(LanguageModelV3ToolCall(
+            let inputString = try openAIJSONStringify(inputValue)
+            continuation.yield(.toolCall(LanguageModelV4ToolCall(
                 toolCallId: state.toolCallId,
                 toolName: state.toolName,
                 input: inputString,
@@ -2489,100 +2503,81 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 providerMetadata: nil
             )))
         } catch {
-            continuation.yield(.error(error: .string(String(describing: error))))
+            continuation.yield(.error(error: .error(error)))
         }
+    }
 
-        ongoingToolCalls[outputIndex] = nil
+    private func resolveOutputItemId(_ id: String, outputIndex: Double?, activeOutputItemIds: IndexMap<String>) -> String {
+        outputIndex.flatMap { activeOutputItemIds[$0] } ?? id
     }
 
     private func handleReasoningSummaryPartAdded(
         _ chunk: [String: JSONValue],
-        activeReasoning: inout [String: ReasoningState],
-        continuation: AsyncThrowingStream<LanguageModelV3StreamPart, Error>.Continuation
+        activeOutputItemIds: IndexMap<String>,
+        activeReasoning: inout [Data: ReasoningState],
+        continuation: AsyncThrowingStream<LanguageModelV4StreamPart, Error>.Continuation
     ) {
-        guard let itemId = chunk["item_id"]?.stringValue,
-              var state = activeReasoning[itemId],
-              let summaryIndex = chunk["summary_index"]?.intValue,
-              summaryIndex >= 0 else {
-            return
+        let itemId = resolveOutputItemId(chunk["item_id"]!.stringValue!, outputIndex: chunk["output_index"]?.numberValue, activeOutputItemIds: activeOutputItemIds)
+        let summaryIndex = chunk["summary_index"]!.numberValue!
+        guard summaryIndex > 0, let state = activeReasoning[Data(itemId.utf8)] else { return }
+        state.summaryParts[summaryIndex] = .active
+        let concluding = state.summaryParts.ordered.filter { $0.1 == .canConclude }.map(\.0)
+        for index in concluding {
+            continuation.yield(.reasoningEnd(id: "\(itemId):\(jsNumberString(index))", providerMetadata: openAIProviderMetadata(["itemId": .string(itemId)])))
+            state.summaryParts[index] = .concluded
         }
-
-        // The first reasoning start is emitted by `response.output_item.added`.
-        guard summaryIndex > 0 else { return }
-
-        if state.summaryParts[summaryIndex] == nil {
-            // Since there is a new active summary part, conclude all can-conclude parts.
-            var concludedIndices: [Int] = []
-            concludedIndices.reserveCapacity(state.summaryParts.count)
-            for (index, status) in state.summaryParts where status == .canConclude {
-                concludedIndices.append(index)
-            }
-            concludedIndices.sort()
-
-            for index in concludedIndices {
-                let endMetadata = openAIProviderMetadata(["itemId": .string(itemId)])
-                continuation.yield(.reasoningEnd(id: "\(itemId):\(index)", providerMetadata: endMetadata))
-                state.summaryParts[index] = .concluded
-            }
-
-            state.summaryParts[summaryIndex] = .active
-            activeReasoning[itemId] = state
-
-            let startMetadata = openAIProviderMetadata([
-                "itemId": .string(itemId),
-                "reasoningEncryptedContent": state.encryptedContent.map(JSONValue.string) ?? .null
-            ])
-            continuation.yield(.reasoningStart(id: "\(itemId):\(summaryIndex)", providerMetadata: startMetadata))
-        }
+        let metadata = openAIProviderMetadata([
+            "itemId": .string(itemId), "reasoningEncryptedContent": state.encryptedContent.map(JSONValue.string) ?? .null
+        ])
+        continuation.yield(.reasoningStart(id: "\(itemId):\(jsNumberString(summaryIndex))", providerMetadata: metadata))
     }
 
     private func handleReasoningSummaryTextDelta(
         _ chunk: [String: JSONValue],
-        continuation: AsyncThrowingStream<LanguageModelV3StreamPart, Error>.Continuation
+        activeOutputItemIds: IndexMap<String>,
+        continuation: AsyncThrowingStream<LanguageModelV4StreamPart, Error>.Continuation
     ) {
-        guard let itemId = chunk["item_id"]?.stringValue,
-              let summaryIndex = chunk["summary_index"]?.intValue,
+        guard let wireId = chunk["item_id"]?.stringValue,
+              let summaryIndex = chunk["summary_index"]?.numberValue,
               let delta = chunk["delta"]?.stringValue else {
             return
         }
+        let itemId = resolveOutputItemId(wireId, outputIndex: chunk["output_index"]?.numberValue, activeOutputItemIds: activeOutputItemIds)
         let metadata = openAIProviderMetadata(["itemId": .string(itemId)])
-        continuation.yield(.reasoningDelta(id: "\(itemId):\(summaryIndex)", delta: delta, providerMetadata: metadata))
+        continuation.yield(.reasoningDelta(id: "\(itemId):\(jsNumberString(summaryIndex))", delta: delta, providerMetadata: metadata))
     }
 
     private func handleReasoningSummaryPartDone(
         _ chunk: [String: JSONValue],
-        store: Bool,
-        activeReasoning: inout [String: ReasoningState],
-        continuation: AsyncThrowingStream<LanguageModelV3StreamPart, Error>.Continuation
+        store: Bool?,
+        activeOutputItemIds: IndexMap<String>,
+        activeReasoning: inout [Data: ReasoningState],
+        continuation: AsyncThrowingStream<LanguageModelV4StreamPart, Error>.Continuation
     ) {
-        guard let itemId = chunk["item_id"]?.stringValue,
-              let summaryIndex = chunk["summary_index"]?.intValue,
-              var state = activeReasoning[itemId],
-              state.summaryParts[summaryIndex] != nil else {
-            return
-        }
-
-        if store {
+        let itemId = resolveOutputItemId(chunk["item_id"]!.stringValue!, outputIndex: chunk["output_index"]?.numberValue, activeOutputItemIds: activeOutputItemIds)
+        guard let summaryIndex = chunk["summary_index"]?.numberValue, let state = activeReasoning[Data(itemId.utf8)] else { return }
+        if store == true {
             let metadata = openAIProviderMetadata(["itemId": .string(itemId)])
-            continuation.yield(.reasoningEnd(id: "\(itemId):\(summaryIndex)", providerMetadata: metadata))
+            continuation.yield(.reasoningEnd(id: "\(itemId):\(jsNumberString(summaryIndex))", providerMetadata: metadata))
             state.summaryParts[summaryIndex] = .concluded
         } else {
             state.summaryParts[summaryIndex] = .canConclude
         }
 
-        activeReasoning[itemId] = state
     }
 
     private func handleTextDelta(
         _ chunk: [String: JSONValue],
         logprobsRequested: Bool,
+        activeOutputItemIds: IndexMap<String>,
         collectedLogprobs: inout [JSONValue],
-        continuation: AsyncThrowingStream<LanguageModelV3StreamPart, Error>.Continuation
+        continuation: AsyncThrowingStream<LanguageModelV4StreamPart, Error>.Continuation
     ) {
-        guard let itemId = chunk["item_id"]?.stringValue,
+        guard let wireId = chunk["item_id"]?.stringValue,
               let delta = chunk["delta"]?.stringValue else {
             return
         }
+        let itemId = resolveOutputItemId(wireId, outputIndex: chunk["output_index"]?.numberValue, activeOutputItemIds: activeOutputItemIds)
         continuation.yield(.textDelta(id: itemId, delta: delta, providerMetadata: nil))
         if logprobsRequested, let logprobValue = chunk["logprobs"], logprobValue != .null {
             collectedLogprobs.append(logprobValue)
@@ -2592,107 +2587,35 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
     private func handleAnnotationAdded(
         _ chunk: [String: JSONValue],
         ongoingAnnotations: inout [JSONValue],
-        continuation: AsyncThrowingStream<LanguageModelV3StreamPart, Error>.Continuation
+        sourceState: SourceState,
+        continuation: AsyncThrowingStream<LanguageModelV4StreamPart, Error>.Continuation
     ) {
-        guard let annotationValue = chunk["annotation"],
-              let filteredAnnotationValue = filterOpenAIResponsesAnnotation(annotationValue),
-              let annotation = filteredAnnotationValue.objectValue,
-              let type = annotation["type"]?.stringValue else {
-            return
-        }
-        ongoingAnnotations.append(filteredAnnotationValue)
-
-        switch type {
-        case "url_citation":
-            guard let url = annotation["url"]?.stringValue else { return }
-            let title = annotation["title"]?.stringValue
-            continuation.yield(.source(.url(
-                id: nextSourceId(),
-                url: url,
-                title: title,
-                providerMetadata: nil
-            )))
-
-        case "file_citation":
-            guard let fileId = annotation["file_id"]?.stringValue,
-                  let filename = annotation["filename"]?.stringValue else { return }
-            let title = filename
-
-            var metadataItems: [String: JSONValue] = [
-                "type": .string("file_citation"),
-                "fileId": .string(fileId)
-            ]
-            if let index = annotation["index"], index != .null {
-                metadataItems["index"] = index
-            }
-
-            continuation.yield(.source(.document(
-                id: nextSourceId(),
-                mediaType: "text/plain",
-                title: title,
-                filename: filename,
-                providerMetadata: openAIProviderMetadata(metadataItems)
-            )))
-
-        case "container_file_citation":
-            guard let fileId = annotation["file_id"]?.stringValue,
-                  let containerId = annotation["container_id"]?.stringValue,
-                  let filename = annotation["filename"]?.stringValue else { return }
-            let title = filename
-
-            continuation.yield(.source(.document(
-                id: nextSourceId(),
-                mediaType: "text/plain",
-                title: title,
-                filename: filename,
-                providerMetadata: openAIProviderMetadata([
-                    "type": .string("container_file_citation"),
-                    "fileId": .string(fileId),
-                    "containerId": .string(containerId)
-                ])
-            )))
-
-        case "file_path":
-            guard let fileId = annotation["file_id"]?.stringValue else { return }
-
-            var metadataItems: [String: JSONValue] = [
-                "type": .string("file_path"),
-                "fileId": .string(fileId)
-            ]
-            if let index = annotation["index"], index != .null {
-                metadataItems["index"] = index
-            }
-
-            continuation.yield(.source(.document(
-                id: nextSourceId(),
-                mediaType: "application/octet-stream",
-                title: fileId,
-                filename: fileId,
-                providerMetadata: openAIProviderMetadata(metadataItems)
-            )))
-
-        default:
-            break
+        let annotation = chunk["annotation"]!
+        ongoingAnnotations.append(annotation)
+        let type = annotation.objectValue!["type"]
+        if type == .string("url_citation") || type == .string("file_citation") {
+            sourceState.fallbackAnnotations.append(annotation)
+        } else {
+            continuation.yield(.source(annotationSource(annotation, id: nextSourceId())))
         }
     }
 
     private func handleResponseFailed(
         _ chunk: [String: JSONValue],
+        parsedUsage: OpenAIResponsesResponse.Usage?,
         hasFunctionCall: Bool,
-        finishReason: inout LanguageModelV3FinishReason,
-        usage: inout LanguageModelV3Usage,
-        responseId: inout String?,
-        serviceTier: inout String?,
+        finishReason: inout LanguageModelV4FinishReason,
+        usage: inout LanguageModelV4Usage,
         encounteredStreamError: inout Bool,
-        continuation: AsyncThrowingStream<LanguageModelV3StreamPart, Error>.Continuation
+        continuation: AsyncThrowingStream<LanguageModelV4StreamPart, Error>.Continuation
     ) {
         guard let responseObject = chunk["response"]?.objectValue else {
             return
         }
 
         let incompleteReason = responseObject["incomplete_details"]?.objectValue?["reason"]?.stringValue
-        if let incompleteReason {
-            finishReason = LanguageModelV3FinishReason(
+        if let incompleteReason, !incompleteReason.isEmpty {
+            finishReason = LanguageModelV4FinishReason(
                 unified: mapOpenAIResponsesFinishReason(
                     finishReason: incompleteReason,
                     hasFunctionCall: hasFunctionCall
@@ -2700,22 +2623,10 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
                 raw: incompleteReason
             )
         } else {
-            finishReason = .init(unified: .error, raw: "error")
+            finishReason = .init(unified: .error, raw: incompleteReason ?? "error")
         }
 
-        if let usageObject = responseObject["usage"]?.objectValue {
-            usage = makeUsage(from: usageObject)
-        } else if responseObject["usage"] != nil {
-            usage = LanguageModelV3Usage()
-        }
-
-        if let tier = responseObject["service_tier"]?.stringValue {
-            serviceTier = tier
-        }
-
-        if responseId == nil, let id = responseObject["id"]?.stringValue {
-            responseId = id
-        }
+        usage = convertOpenAIResponsesUsage(parsedUsage)
 
         guard !encounteredStreamError,
               let errorPayload = makeResponseFailedStreamErrorPayload(from: chunk) else {
@@ -2723,7 +2634,7 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         }
 
         encounteredStreamError = true
-        continuation.yield(.error(error: errorPayload))
+        continuation.yield(.error(error: createOpenAIProviderStreamError(errorPayload).map(LanguageModelV4StreamError.providerStreamError) ?? .value(errorPayload)))
     }
 
     private func makeResponseFailedStreamErrorPayload(from chunk: [String: JSONValue]) -> JSONValue? {
@@ -2733,13 +2644,12 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
             return nil
         }
 
+        var failure: [String: JSONValue] = ["error": errorValue]
+        failure["incomplete_details"] = responseObject["incomplete_details"]
+        failure["service_tier"] = responseObject["service_tier"]
         var payload: [String: JSONValue] = [
             "type": .string("response.failed"),
-            "response": .object([
-                "error": errorValue,
-                "incomplete_details": responseObject["incomplete_details"] ?? .null,
-                "service_tier": responseObject["service_tier"] ?? .null
-            ])
+            "response": .object(failure)
         ]
         if let sequenceNumber = chunk["sequence_number"] {
             payload["sequence_number"] = sequenceNumber
@@ -2755,18 +2665,11 @@ public final class OpenAIResponsesLanguageModel: LanguageModelV3 {
         }
         let timestamp = response["created_at"]?.numberValue.map { Date(timeIntervalSince1970: $0) }
         let modelId = response["model"]?.stringValue
-        let serviceTier = response["service_tier"]?.stringValue
-        return ResponseMetadata(id: id, modelId: modelId, timestamp: timestamp, serviceTier: serviceTier)
+        return ResponseMetadata(id: id, modelId: modelId, timestamp: timestamp)
     }
 
-    private func escapeJSONString(_ value: String) -> String {
-        if let data = try? JSONEncoder().encode(JSONValue.string(value)),
-           var string = String(data: data, encoding: .utf8) {
-            string.removeFirst()
-            string.removeLast()
-            return string
-        }
-        return value
+    private func escapeJSONDelta(_ value: String) throws -> String {
+        String(try openAIJSONStringify(.string(value)).dropFirst().dropLast())
     }
 }
 
@@ -2780,86 +2683,46 @@ private extension ParseJSONResult where Output == OpenAIResponsesChunk {
         }
     }
 
-    var streamErrorPayload: JSONValue {
-        switch self {
-        case .failure(let error, let raw):
-            return serializeStreamParseError(error: error, raw: raw)
-        case .success:
-            return .string("Unknown stream parsing error")
-        }
-    }
 }
 
-private func serializeStreamParseError(error: Error, raw: Any?) -> JSONValue {
-    if let typeValidationError = error as? TypeValidationError {
-        var payload: [String: JSONValue] = [
-            "name": .string(typeValidationError.name),
-            "message": .string(typeValidationError.message)
-        ]
-
-        if let value = typeValidationError.value {
-            payload["value"] = (try? jsonValue(from: value)) ?? .string(String(describing: value))
-        } else if let raw {
-            payload["value"] = (try? jsonValue(from: raw)) ?? .null
-        }
-
-        return .object(payload)
-    }
-
-    if let jsonParseError = error as? JSONParseError {
-        return .object([
-            "name": .string(jsonParseError.name),
-            "message": .string(jsonParseError.message),
-            "text": .string(jsonParseError.text)
-        ])
-    }
-
-    var payload: [String: JSONValue] = [
-        "name": .string("Error"),
-        "message": .string(AISDKProvider.getErrorMessage(error))
-    ]
-
-    if let raw {
-        payload["value"] = (try? jsonValue(from: raw)) ?? .null
-    }
-
-    return .object(payload)
-}
-
-private func convertOpenAIResponsesUsage(_ usage: OpenAIResponsesResponse.Usage?) -> LanguageModelV3Usage {
+private func convertOpenAIResponsesUsage(_ usage: OpenAIResponsesResponse.Usage?) -> LanguageModelV4Usage {
     // Port of `packages/openai/src/responses/convert-openai-responses-usage.ts`
     guard let usage else {
-        return LanguageModelV3Usage()
+        return LanguageModelV4Usage()
     }
 
     let inputTokens = usage.inputTokens
     let outputTokens = usage.outputTokens
-    let cachedTokens = usage.inputTokensDetails?.cachedTokens ?? 0
-    let cacheWriteTokens = usage.inputTokensDetails?.cacheWriteTokens
-    let reasoningTokens = usage.outputTokensDetails?.reasoningTokens ?? 0
+    func count(_ value: JSONValue?, missing: Int? = nil) -> Int? {
+        guard let value, value != .null else { return missing }
+        guard case .number(let number) = value else { return nil }
+        return Int(exactly: number)
+    }
+    func subtract(_ total: Int?, _ part: Int?) -> Int? {
+        guard let total, let part else { return nil }
+        let result = total.subtractingReportingOverflow(part)
+        return result.overflow ? nil : result.partialValue
+    }
+    let details = usage.rawValue.objectValue
+    let cachedTokens = count(details?["input_tokens_details"]?.objectValue?["cached_tokens"], missing: 0)
+    let cacheWriteValue = details?["input_tokens_details"]?.objectValue?["cache_write_tokens"]
+    let cacheWriteTokens = count(cacheWriteValue)
+    let reasoningTokens = count(details?["output_tokens_details"]?.objectValue?["reasoning_tokens"], missing: 0)
 
-    return LanguageModelV3Usage(
+    return LanguageModelV4Usage(
         inputTokens: .init(
             total: inputTokens,
-            noCache: inputTokens - cachedTokens - (cacheWriteTokens ?? 0),
+            noCache: subtract(subtract(inputTokens, cachedTokens), count(cacheWriteValue, missing: 0)),
             cacheRead: cachedTokens,
             cacheWrite: cacheWriteTokens
         ),
         outputTokens: .init(
             total: outputTokens,
-            text: outputTokens - reasoningTokens,
+            text: subtract(outputTokens, reasoningTokens),
             reasoning: reasoningTokens
         ),
-        raw: try? JSONEncoder().encodeToJSONValue(usage)
+        raw: usage.rawValue
     )
-}
-
-private extension JSONEncoder {
-    func encodeToJSONValue<T: Encodable>(_ value: T) throws -> JSONValue {
-        let data = try encode(value)
-        let raw = try JSONSerialization.jsonObject(with: data, options: [])
-        return try jsonValue(from: raw)
-    }
 }
 
 private extension JSONValue {
@@ -2891,8 +2754,4 @@ private extension JSONValue {
         return nil
     }
 
-    var intValue: Int? {
-        guard let number = numberValue else { return nil }
-        return Int(number)
-    }
 }

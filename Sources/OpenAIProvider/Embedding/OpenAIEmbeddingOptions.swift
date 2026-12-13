@@ -2,7 +2,7 @@ import Foundation
 import AISDKProvider
 import AISDKProviderUtils
 
-private func parseOptionalNumber(_ dict: [String: JSONValue], key: String, allowNull: Bool = false) throws -> Double? {
+private func parseOptionalNumber(_ dict: [String: JSONValue], key: String, allowNull: Bool = false) throws -> Int? {
     guard let value = dict[key] else { return nil }
     if value == .null {
         if allowNull {
@@ -11,11 +11,11 @@ private func parseOptionalNumber(_ dict: [String: JSONValue], key: String, allow
         let error = SchemaValidationIssuesError(vendor: "openai", issues: "\(key) must be a number")
         throw TypeValidationError.wrap(value: value, cause: error)
     }
-    guard case .number(let number) = value else {
+    guard case .number(let number) = value, let integer = Int(exactly: number) else {
         let error = SchemaValidationIssuesError(vendor: "openai", issues: "\(key) must be a number")
         throw TypeValidationError.wrap(value: value, cause: error)
     }
-    return number
+    return integer
 }
 
 private func parseOptionalString(_ dict: [String: JSONValue], key: String, allowNull: Bool = false) throws -> String? {
@@ -34,24 +34,22 @@ private func parseOptionalString(_ dict: [String: JSONValue], key: String, allow
     return string
 }
 
-public struct OpenAIEmbeddingProviderOptions: Sendable, Equatable {
-    public let dimensions: Double?
+public struct OpenAIEmbeddingModelOptions: Sendable, Equatable {
+    public let dimensions: Int?
     public let user: String?
 
-    public init(dimensions: Double? = nil, user: String? = nil) {
+    public init(dimensions: Int? = nil, user: String? = nil) {
         self.dimensions = dimensions
         self.user = user
     }
 }
-
-public typealias OpenAIEmbeddingModelOptions = OpenAIEmbeddingProviderOptions
 
 private let openaiEmbeddingProviderOptionsJSONSchema: JSONValue = .object([
     "type": .string("object"),
     "additionalProperties": .bool(true),
     "properties": .object([
         "dimensions": .object([
-            "type": .string("number")
+            "type": .string("integer")
         ]),
         "user": .object([
             "type": .string("string")
@@ -59,7 +57,7 @@ private let openaiEmbeddingProviderOptionsJSONSchema: JSONValue = .object([
     ])
 ])
 
-public let openaiEmbeddingProviderOptionsSchema = FlexibleSchema<OpenAIEmbeddingProviderOptions>(
+public let openaiEmbeddingProviderOptionsSchema = FlexibleSchema<OpenAIEmbeddingModelOptions>(
     Schema(
         jsonSchemaResolver: { openaiEmbeddingProviderOptionsJSONSchema },
         validator: { value in
@@ -70,7 +68,7 @@ public let openaiEmbeddingProviderOptionsSchema = FlexibleSchema<OpenAIEmbedding
                     return .failure(error: TypeValidationError.wrap(value: value, cause: error))
                 }
 
-                let options = OpenAIEmbeddingProviderOptions(
+                let options = OpenAIEmbeddingModelOptions(
                     dimensions: try parseOptionalNumber(dict, key: "dimensions", allowNull: false),
                     user: try parseOptionalString(dict, key: "user", allowNull: false)
                 )

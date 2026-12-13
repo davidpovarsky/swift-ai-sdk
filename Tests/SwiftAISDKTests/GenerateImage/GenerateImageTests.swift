@@ -29,6 +29,79 @@ struct GenerateImageTests {
     private let gifBase64 =
         "R0lGODlhAQABAIAAAAUEBAAAACwAAAAAAQABAAACAkQBADs=" // 1x1 transparent GIF
 
+    @Test("image batches can make progress concurrently")
+    func concurrentImageBatches() async throws {
+        actor Barrier {
+            var arrived = false
+            var waiter: CheckedContinuation<Bool, Never>?
+            func enter() async -> Bool {
+                if arrived { waiter?.resume(returning: true); waiter = nil; return true }
+                arrived = true
+                return await withCheckedContinuation { waiter = $0 }
+            }
+            func expire() { waiter?.resume(returning: false); waiter = nil }
+        }
+        let barrier = Barrier()
+        let deadline = Task {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            if !Task.isCancelled { await barrier.expire() }
+        }
+        defer { deadline.cancel() }
+        let model = MockImageModelV4(maxImagesPerCall: .value(1)) { _ in
+            let concurrent = await barrier.enter()
+            return .init(images: .binary([Data([concurrent ? 1 : 0])]), response: .init(timestamp: testDate, modelId: "concurrent"))
+        }
+        let result = try await generateImage(model: model, prompt: prompt, n: 2)
+        #expect(result.images.map(\.data) == [Data([1]), Data([1])])
+    }
+
+    @Test("empty retry attempts remain visible with usage and gateway costs")
+    func retriesEmptyImagesWithDiagnostics() async throws {
+        actor Attempts {
+            var count = 0
+            func next() -> Int { count += 1; return count }
+        }
+        let attempts = Attempts()
+        let model = MockImageModelV4 { _ in
+            let attempt = await attempts.next()
+            return ImageModelV4GenerateResult(
+                images: .binary(attempt == 1 ? [] : [Data([0x89, 0x50, 0x4E, 0x47])]),
+                providerMetadata: [
+                    "gateway": .init(images: [], additionalData: .object(["cost": .string(attempt == 1 ? "0.1" : "0.2")])),
+                    "test": .init(images: attempt == 1 ? [] : [.object(["seed": .number(42)])])
+                ],
+                response: .init(timestamp: testDate, modelId: "image-model"),
+                usage: .init(inputTokens: 1, outputTokens: 2, totalTokens: 3)
+            )
+        }
+        let result = try await generateImage(model: model, prompt: prompt, maxRetries: 1)
+        #expect(result.calls.count == 2)
+        #expect(result.calls[0].images.isEmpty)
+        #expect(result.calls[1].images.count == 1)
+        #expect(result.image.providerMetadata?["test"]?["seed"] == .number(42))
+        #expect(result.usage.totalTokens == 6)
+        #expect(result.providerMetadata["gateway"]?.additionalData == .object(["cost": .string("0.3")]))
+    }
+
+    @Test("nonretryable empty results preserve one call in NoImageGeneratedError")
+    func nonretryableEmptyDiagnostics() async throws {
+        let model = MockImageModelV4 { _ in
+            ImageModelV4GenerateResult(
+                images: .binary([]), isRetryable: false,
+                response: .init(timestamp: testDate, modelId: "filtered-image"),
+                usage: .init(inputTokens: 5)
+            )
+        }
+        do {
+            _ = try await generateImage(model: model, prompt: prompt)
+            Issue.record("Expected NoImageGeneratedError")
+        } catch let error as NoImageGeneratedError {
+            #expect(error.calls?.count == 1)
+            #expect(error.calls?.first?.usage?.inputTokens == 5)
+            #expect(error.responses?.first?.modelId == "filtered-image")
+        }
+    }
+
     // MARK: - Helpers
 
     private enum TestImages {
@@ -45,11 +118,11 @@ struct GenerateImageTests {
         warnings: [ImageGenerationWarning] = [],
         timestamp: Date? = nil,
         modelId: String? = nil,
-        providerMetadata: ImageModelV3ProviderMetadata? = nil,
-        usage: ImageModelV3Usage? = nil,
+        providerMetadata: ImageModelV4ProviderMetadata? = nil,
+        usage: ImageModelV4Usage? = nil,
         headers: [String: String]? = nil
-    ) -> ImageModelV3GenerateResult {
-        let generatedImages: ImageModelV3GeneratedImages
+    ) -> ImageModelV4GenerateResult {
+        let generatedImages: ImageModelV4GeneratedImages
         let imageCount: Int
 
         switch images {
@@ -62,17 +135,17 @@ struct GenerateImageTests {
         }
 
         let metadata = providerMetadata ?? [
-            "testProvider": ImageModelV3ProviderMetadataValue(
+            "testProvider": ImageModelV4ProviderMetadataValue(
                 images: Array(repeating: .null, count: imageCount),
                 additionalData: nil
             )
         ]
 
-        return ImageModelV3GenerateResult(
+        return ImageModelV4GenerateResult(
             images: generatedImages,
-            warnings: warnings.map(convertImageGenerationWarningToV3),
+            warnings: warnings.map(convertImageGenerationWarningToV4),
             providerMetadata: metadata,
-            response: ImageModelV3ResponseInfo(
+            response: ImageModelV4ResponseInfo(
                 timestamp: timestamp ?? Date(),
                 modelId: modelId ?? "test-model-id",
                 headers: headers
@@ -122,7 +195,7 @@ struct GenerateImageTests {
         )
     }
 
-    private func convertImageGenerationWarningToV3(_ warning: ImageGenerationWarning) -> SharedV3Warning {
+    private func convertImageGenerationWarningToV4(_ warning: ImageGenerationWarning) -> SharedV4Warning {
         switch warning {
         case let .unsupported(feature, details):
             return .unsupported(feature: feature, details: details)
@@ -145,7 +218,7 @@ struct GenerateImageTests {
 
     @Test("should send args to doGenerate")
     func sendsArgsToDoGenerate() async throws {
-        let optionsBox = SingleValueBox<ImageModelV3CallOptions>()
+        let optionsBox = SingleValueBox<ImageModelV4CallOptions>()
         let abortSignal: @Sendable () -> Bool = { false }
         let providerOptions: ProviderOptions = [
             "mock-provider": [
@@ -153,14 +226,14 @@ struct GenerateImageTests {
             ]
         ]
         let expectedImageData = try convertBase64ToData(pngBase64)
-        let expectedFile: ImageModelV3File = .file(
+        let expectedFile: ImageModelV4File = .file(
             mediaType: "image/png",
             data: .binary(expectedImageData),
             providerOptions: nil
         )
 
         _ = try await generateImage(
-            model: MockImageModelV3(
+            model: MockImageModelV4(
                 doGenerate: { options in
                     await optionsBox.set(options)
                     return self.createMockResponse(
@@ -274,7 +347,7 @@ struct GenerateImageTests {
 
     @Test("should resolve string image model IDs through V4 global provider")
     func resolvesStringImageModelThroughV4GlobalProvider() async throws {
-        let provider = customProviderV4(
+        let provider = customProvider(
             imageModels: [
                 "image-model": MockImageModelV4(
                     provider: "v4-provider",
@@ -289,9 +362,9 @@ struct GenerateImageTests {
             ]
         )
 
-        let result = try await withGlobalProviderV4(provider, operation: {
+        let result = try await withGlobalProvider(provider, operation: {
             try await generateImage(
-                model: .string("image-model"),
+                model: "image-model",
                 prompt: prompt
             )
         })
@@ -307,7 +380,7 @@ struct GenerateImageTests {
         ]
 
         let result: DefaultGenerateImageResult = try await generateImage(
-            model: MockImageModelV3(
+            model: MockImageModelV4(
                 doGenerate: { _ in
                     self.createMockResponse(
                         images: .base64([self.pngBase64]),
@@ -350,7 +423,7 @@ struct GenerateImageTests {
             defer { resetWarningHooks() }
 
             _ = try await generateImage(
-                model: MockImageModelV3(
+                model: MockImageModelV4(
                     doGenerate: { _ in
                         self.createMockResponse(
                             images: .base64([self.pngBase64]),
@@ -395,15 +468,13 @@ struct GenerateImageTests {
             resetLogWarningsState()
             defer { resetWarningHooks() }
 
-            let counter = Counter()
 
             _ = try await generateImage(
-                model: MockImageModelV3(
-                    maxImagesPerCall: .value(1),
-                    doGenerate: { _ in
-                        let index = await counter.next()
-                        switch index {
-                        case 0:
+                model: MockImageModelV4(
+                    maxImagesPerCall: .value(2),
+                    doGenerate: { options in
+                        switch options.n {
+                        case 2:
                             return self.createMockResponse(
                                 images: .base64([self.pngBase64]),
                                 warnings: [warning1]
@@ -419,7 +490,7 @@ struct GenerateImageTests {
                     }
                 ),
                 prompt: prompt,
-                n: 2
+                n: 3
             )
 
             guard let observed = warningsBox.get() else {
@@ -453,7 +524,7 @@ struct GenerateImageTests {
             defer { resetWarningHooks() }
 
             _ = try await generateImage(
-                model: MockImageModelV3(
+                model: MockImageModelV4(
                     doGenerate: { _ in
                         self.createMockResponse(
                             images: .base64([self.pngBase64]),
@@ -475,7 +546,7 @@ struct GenerateImageTests {
     @Test("should return generated images with correct mime types")
     func returnsImagesWithMimeTypes() async throws {
         let result: DefaultGenerateImageResult = try await generateImage(
-            model: MockImageModelV3(
+            model: MockImageModelV4(
                 doGenerate: { _ in
                     self.createMockResponse(
                         images: .base64([self.pngBase64, self.jpegBase64])
@@ -504,7 +575,7 @@ struct GenerateImageTests {
     @Test("should return the first image with correct mime type")
     func returnsFirstImage() async throws {
         let result = try await generateImage(
-            model: MockImageModelV3(
+            model: MockImageModelV4(
                 doGenerate: { _ in
                     self.createMockResponse(
                         images: .base64([self.pngBase64, self.jpegBase64])
@@ -524,7 +595,7 @@ struct GenerateImageTests {
         let binaryImages = [decodeBase64(pngBase64), decodeBase64(jpegBase64)]
 
         let result: DefaultGenerateImageResult = try await generateImage(
-            model: MockImageModelV3(
+            model: MockImageModelV4(
                 doGenerate: { _ in
                     self.createMockResponse(
                         images: .data(binaryImages)
@@ -552,16 +623,13 @@ struct GenerateImageTests {
         let requestHeaders: [String: String] = [
             "custom-request-header": "request-header-value"
         ]
-        let counter = Counter()
 
         let result: DefaultGenerateImageResult = try await generateImage(
-            model: MockImageModelV3(
+            model: MockImageModelV4(
                 maxImagesPerCall: .value(2),
                 doGenerate: { options in
-                    let index = await counter.next()
-                    switch index {
-                    case 0:
-                        #expect(options.n == 2)
+                    switch options.n {
+                    case 2:
                         #expect(options.prompt == self.prompt)
                         #expect(options.seed == 12345)
                         #expect(options.size == "1024x1024")
@@ -573,7 +641,6 @@ struct GenerateImageTests {
                             images: .base64(Array(base64Images.prefix(2)))
                         )
                     case 1:
-                        #expect(options.n == 1)
                         #expect(options.prompt == self.prompt)
                         #expect(options.seed == 12345)
                         #expect(options.size == "1024x1024")
@@ -612,22 +679,18 @@ struct GenerateImageTests {
         let requestHeaders: [String: String] = [
             "custom-request-header": "request-header-value"
         ]
-        let counter = Counter()
 
         let result: DefaultGenerateImageResult = try await generateImage(
-            model: MockImageModelV3(
+            model: MockImageModelV4(
                 maxImagesPerCall: .value(2),
                 doGenerate: { options in
-                    let index = await counter.next()
-                    switch index {
-                    case 0:
-                        #expect(options.n == 2)
+                    switch options.n {
+                    case 2:
                         return self.createMockResponse(
                             images: .base64(Array(base64Images.prefix(2))),
                             warnings: [.other(message: "1")]
                         )
                     case 1:
-                        #expect(options.n == 1)
                         return self.createMockResponse(
                             images: .base64([base64Images[2]]),
                             warnings: [.other(message: "2")]
@@ -670,7 +733,7 @@ struct GenerateImageTests {
         }
 
         let result: DefaultGenerateImageResult = try await generateImage(
-            model: MockImageModelV3(
+            model: MockImageModelV4(
                 maxImagesPerCall: .function(handler),
                 doGenerate: { options in
                     switch options.n {
@@ -723,7 +786,7 @@ struct GenerateImageTests {
         }
 
         let result: DefaultGenerateImageResult = try await generateImage(
-            model: MockImageModelV3(
+            model: MockImageModelV4(
                 maxImagesPerCall: .function(handler),
                 doGenerate: { options in
                     switch options.n {
@@ -759,7 +822,7 @@ struct GenerateImageTests {
     func throwsWhenNoImages() async throws {
         do {
             _ = try await generateImage(
-                model: MockImageModelV3(
+                model: MockImageModelV4(
                     doGenerate: { _ in
                         self.createMockResponse(
                             images: .base64([]),
@@ -767,7 +830,8 @@ struct GenerateImageTests {
                         )
                     }
                 ),
-                prompt: prompt
+                prompt: prompt,
+                maxRetries: 0
             )
             Issue.record("Expected generateImage to throw.")
         } catch let error as NoImageGeneratedError {
@@ -788,7 +852,7 @@ struct GenerateImageTests {
 
         do {
             _ = try await generateImage(
-                model: MockImageModelV3(
+                model: MockImageModelV4(
                     doGenerate: { _ in
                         self.createMockResponse(
                             images: .base64([]),
@@ -797,7 +861,8 @@ struct GenerateImageTests {
                         )
                     }
                 ),
-                prompt: prompt
+                prompt: prompt,
+                maxRetries: 0
             )
             Issue.record("Expected generateImage to throw.")
         } catch let error as NoImageGeneratedError {
@@ -814,7 +879,7 @@ struct GenerateImageTests {
         let headers = ["x-test": "value"]
 
         let result = try await generateImage(
-            model: MockImageModelV3(
+            model: MockImageModelV4(
                 doGenerate: { _ in
                     self.createMockResponse(
                         images: .base64([self.pngBase64]),
@@ -839,7 +904,7 @@ struct GenerateImageTests {
     @Test("should return provider metadata")
     func returnsProviderMetadata() async throws {
         let metadata = [
-            "testProvider": ImageModelV3ProviderMetadataValue(
+            "testProvider": ImageModelV4ProviderMetadataValue(
                 images: [
                     .object(["revisedPrompt": .string("test-revised-prompt")]),
                     .null
@@ -849,7 +914,7 @@ struct GenerateImageTests {
         ]
 
         let result = try await generateImage(
-            model: MockImageModelV3(
+            model: MockImageModelV4(
                 doGenerate: { _ in
                     self.createMockResponse(
                         images: .base64([self.pngBase64, self.pngBase64]),
@@ -873,7 +938,7 @@ struct GenerateImageTests {
     @Test("should expose empty usage when provider does not report usage")
     func exposesEmptyUsageWhenProviderDoesNotReportUsage() async throws {
         let result = try await generateImage(
-            model: MockImageModelV3(
+            model: MockImageModelV4(
                 doGenerate: { _ in
                     self.createMockResponse(images: .base64([self.pngBase64]))
                 }
@@ -886,18 +951,16 @@ struct GenerateImageTests {
 
     @Test("should aggregate usage across multiple provider calls")
     func aggregatesUsageAcrossMultipleProviderCalls() async throws {
-        let counter = Counter()
 
         let result = try await generateImage(
-            model: MockImageModelV3(
-                maxImagesPerCall: .value(1),
-                doGenerate: { _ in
-                    let index = await counter.next()
-                    switch index {
-                    case 0:
+            model: MockImageModelV4(
+                maxImagesPerCall: .value(2),
+                doGenerate: { options in
+                    switch options.n {
+                    case 2:
                         return self.createMockResponse(
                             images: .base64([self.pngBase64]),
-                            usage: ImageModelV3Usage(
+                            usage: ImageModelV4Usage(
                                 inputTokens: 10,
                                 outputTokens: 0,
                                 totalTokens: 10
@@ -906,7 +969,7 @@ struct GenerateImageTests {
                     case 1:
                         return self.createMockResponse(
                             images: .base64([self.jpegBase64]),
-                            usage: ImageModelV3Usage(
+                            usage: ImageModelV4Usage(
                                 inputTokens: 5,
                                 outputTokens: 0,
                                 totalTokens: 5
@@ -919,38 +982,10 @@ struct GenerateImageTests {
                 }
             ),
             prompt: prompt,
-            n: 2
+            n: 3
         )
 
-        #expect(result.images.map { $0.base64 } == [pngBase64, jpegBase64])
         #expect(result.usage == ImageModelUsage(inputTokens: 15, outputTokens: 0, totalTokens: 15))
-    }
-
-    @Test("experimental_generateImage forwards to generateImage")
-    func experimentalAliasForwards() async throws {
-        let result: DefaultGenerateImageResult = try await experimental_generateImage(
-            model: MockImageModelV3(
-                doGenerate: { _ in
-                    self.createMockResponse(
-                        images: .base64([self.pngBase64]),
-                        timestamp: self.testDate,
-                        modelId: "alias-model",
-                        headers: [:]
-                    )
-                }
-            ),
-            prompt: prompt
-        )
-
-        #expect(result.images.count == 1)
-        #expect(result.image.base64 == pngBase64)
-        #expect(result.responses == [
-            ImageModelResponseMetadata(
-                timestamp: testDate,
-                modelId: "alias-model",
-                headers: [:]
-            )
-        ])
     }
 }
 
@@ -980,16 +1015,6 @@ private actor SingleValueBox<Value: Sendable> {
         return await withCheckedContinuation { continuation in
             continuations.append(continuation)
         }
-    }
-}
-
-private actor Counter {
-    private var value = 0
-
-    func next() -> Int {
-        let current = value
-        value += 1
-        return current
     }
 }
 

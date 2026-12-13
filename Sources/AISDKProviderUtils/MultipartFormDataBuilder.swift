@@ -13,6 +13,7 @@ public struct MultipartFormDataBuilder: Sendable {
     }
 
     public let boundary: String
+    public private(set) var values: [String: FormDataValue] = [:]
     private var parts: [Part] = []
 
     public init(boundary: String = MultipartFormDataBuilder.makeBoundary()) {
@@ -21,13 +22,21 @@ public struct MultipartFormDataBuilder: Sendable {
 
     /// Appends a simple text field to the multipart payload.
     public mutating func appendField(name: String, value: String) {
-        guard let data = value.data(using: .utf8) else { return }
+        guard let data = Self.normalizeLineBreaks(value).data(using: .utf8) else { return }
+        values[name] = .string(value)
         parts.append(Part(name: name, filename: nil, contentType: nil, data: data))
     }
 
     /// Appends a binary file part to the multipart payload.
     public mutating func appendFile(name: String, filename: String?, contentType: String? = nil, data: Data) {
-        parts.append(Part(name: name, filename: filename, contentType: contentType, data: data))
+        let mediaType = contentType.flatMap { type in
+            !type.isEmpty && type.utf8.allSatisfy { (0x20...0x7E).contains($0) }
+                ? type.lowercased()
+                : nil
+        }
+        values[name] = .data(data, filename: filename ?? "blob", contentType: mediaType)
+        let partFilename: String? = filename == "" ? nil : (filename ?? "blob")
+        parts.append(Part(name: name, filename: partFilename, contentType: mediaType ?? "application/octet-stream", data: data))
     }
 
     /// Builds the multipart body data and returns it together with the Content-Type header value.
@@ -38,9 +47,10 @@ public struct MultipartFormDataBuilder: Sendable {
         for part in parts {
             body.append(boundaryPrefix.data(using: .utf8)!)
 
-            var disposition = "Content-Disposition: form-data; name=\"\(part.name)\""
+            let name = Self.escapeParameter(Self.normalizeLineBreaks(part.name))
+            var disposition = "Content-Disposition: form-data; name=\"\(name)\""
             if let filename = part.filename {
-                disposition += "; filename=\"\(filename)\""
+                disposition += "; filename=\"\(Self.escapeParameter(filename))\""
             }
             body.append("\(disposition)\r\n".data(using: .utf8)!)
 
@@ -62,5 +72,20 @@ public struct MultipartFormDataBuilder: Sendable {
 
     public static func makeBoundary() -> String {
         "----ai-sdk-boundary-\(UUID().uuidString)"
+    }
+
+    // FormData normalizes names and scalar values, but preserves filenames and file bytes.
+    private static func normalizeLineBreaks(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\n", with: "\r\n")
+    }
+
+    private static func escapeParameter(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\r", with: "%0D")
+            .replacingOccurrences(of: "\n", with: "%0A")
+            .replacingOccurrences(of: "\"", with: "%22")
     }
 }

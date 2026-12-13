@@ -53,6 +53,44 @@ struct GatewayLanguageModelTests {
         )
     }
 
+    @Test("retryable failures after HTTP success retain their retry metadata")
+    func retryableSuccessfulStatusFailure() async throws {
+        let model = makeModel(fetch: { _ in
+            throw APICallError(
+                message: "response ended early", url: "https://api.test.com/language-model",
+                requestBodyValues: nil, statusCode: 200, responseBody: "{}", isRetryable: true
+            )
+        })
+        do {
+            _ = try await model.doGenerate(options: .init(prompt: []))
+            Issue.record("Expected response error")
+        } catch let error as GatewayResponseError {
+            #expect(error.statusCode == 200)
+            #expect(error.isRetryable)
+        }
+    }
+
+    @Test("public error messages preserve the server reason and generation id")
+    func publicErrorMessage() async throws {
+        let provider = createGateway(settings: .init(apiKey: "key", fetch: { request in
+            FetchResponse(
+                body: .data(Data(#"{"error":{"message":"Request quota exhausted","type":"rate_limit_exceeded"},"generationId":"gen_quota"}"#.utf8)),
+                urlResponse: try httpResponse(for: request, statusCode: 429, headers: ["Content-Type": "application/json"])
+            )
+        }))
+        let model = try provider.languageModel(modelId: "test-model")
+        do {
+            _ = try await model.doGenerate(options: .init(prompt: []))
+            Issue.record("Expected rate limit error")
+        } catch let error as GatewayRateLimitError {
+            #expect(error.generationId == "gen_quota")
+            #expect(AISDKProvider.getErrorMessage(error).contains("Request quota exhausted"))
+            #expect(AISDKProvider.getErrorMessage(error).contains("gen_quota"))
+            #expect(error.localizedDescription.contains("Request quota exhausted"))
+            #expect(error.localizedDescription.contains("gen_quota"))
+        }
+    }
+
     @Test("doGenerate passes headers, strips abortSignal, and maps response")
     func doGenerateRequestAndResponseMapping() async throws {
         let capture = RequestCapture()
@@ -61,12 +99,13 @@ struct GatewayLanguageModelTests {
             "id": "test-id",
             "created": 1_711_115_037,
             "model": "test-model",
-            "content": ["type": "text", "text": "Hello, World!"],
-            "finish_reason": "stop",
+            "content": [["type": "text", "text": "Hello, World!"]],
+            "finishReason": ["unified": "stop", "raw": "stop"],
             "usage": [
-                "prompt_tokens": 4,
-                "completion_tokens": 30,
+                "inputTokens": ["total": 4, "noCache": 4],
+                "outputTokens": ["total": 30, "text": 30],
             ],
+            "warnings": [["type": "compatibility", "feature": "reasoning", "details": "provider default"]],
         ]
 
         let responseData = try JSONSerialization.data(withJSONObject: responseBody, options: [.sortedKeys])
@@ -87,14 +126,15 @@ struct GatewayLanguageModelTests {
 
         let controller = AbortController()
 
-        let prompt: LanguageModelV3Prompt = [
-            .user(content: [.text(LanguageModelV3TextPart(text: "Hello"))], providerOptions: nil)
+        let prompt: LanguageModelV4Prompt = [
+            .user(content: [.text(LanguageModelV4TextPart(text: "Hello"))], providerOptions: nil)
         ]
 
         let result = try await model.doGenerate(options: .init(
             prompt: prompt,
             abortSignal: { controller.isCancelled },
-            headers: ["Custom-Header": "test-value"]
+            headers: ["Custom-Header": "test-value"],
+            reasoning: .high
         ))
 
         guard let request = await capture.current(),
@@ -110,7 +150,7 @@ struct GatewayLanguageModelTests {
         let headers = normalizedHeaders(request)
         #expect(headers["authorization"] == "Bearer test-token")
         #expect(headers["custom-header"] == "test-value")
-        #expect(headers["ai-language-model-specification-version"] == "3")
+        #expect(headers["ai-language-model-specification-version"] == "4")
         #expect(headers["ai-language-model-id"] == "test-model")
         #expect(headers["ai-language-model-streaming"] == "false")
         for (key, value) in o11yHeaders {
@@ -118,6 +158,7 @@ struct GatewayLanguageModelTests {
         }
 
         #expect(json["abortSignal"] == nil)
+        #expect(json["reasoning"] as? String == "high")
 
         #expect(result.content.count == 1)
         if case .text(let text) = result.content.first {
@@ -126,6 +167,7 @@ struct GatewayLanguageModelTests {
             Issue.record("Expected text content")
         }
 
+        #expect(result.warnings == [.compatibility(feature: "reasoning", details: "provider default")])
         #expect(result.finishReason.unified == .stop)
         #expect(result.finishReason.raw == "stop")
         #expect(result.usage.inputTokens.total == 4)
@@ -134,17 +176,14 @@ struct GatewayLanguageModelTests {
         #expect(result.usage.outputTokens.text == 30)
     }
 
-    @Test("doGenerate encodes binary file parts as base64 data URLs")
+    @Test("doGenerate encodes binary file parts as tagged base64 data")
     func doGenerateEncodesFileParts() async throws {
         let capture = RequestCapture()
 
         let responseBody: [String: Any] = [
-            "content": ["type": "text", "text": "ok"],
-            "finish_reason": "stop",
-            "usage": [
-                "prompt_tokens": 1,
-                "completion_tokens": 1,
-            ],
+            "content": [["type": "text", "text": "ok"]],
+            "finishReason": ["unified": "stop"],
+            "usage": ["inputTokens": ["total": 1], "outputTokens": ["total": 1]],
         ]
         let responseData = try JSONSerialization.data(withJSONObject: responseBody, options: [.sortedKeys])
 
@@ -159,14 +198,18 @@ struct GatewayLanguageModelTests {
         let bytes = Data([1, 2, 3, 4])
         let expectedBase64 = bytes.base64EncodedString()
 
-        let prompt: LanguageModelV3Prompt = [
+        let prompt: LanguageModelV4Prompt = [
             .user(
                 content: [
-                    .text(LanguageModelV3TextPart(text: "Describe:")),
-                    .file(LanguageModelV3FilePart(data: .data(bytes), mediaType: "image/jpeg")),
+                    .text(LanguageModelV4TextPart(text: "Describe:")),
+                    .file(LanguageModelV4FilePart(data: .data(bytes), mediaType: "image/jpeg")),
                 ],
                 providerOptions: nil
-            )
+            ),
+            .assistant(content: [.reasoningFile(.init(data: .data(bytes), mediaType: "application/octet-stream"))], providerOptions: nil),
+            .tool(content: [.toolResult(.init(toolCallId: "call-1", toolName: "read", output: .content(value: [
+                .file(data: .data(bytes), mediaType: "image/png", filename: "result.png", providerOptions: nil)
+            ])))], providerOptions: nil)
         ]
 
         _ = try await model.doGenerate(options: .init(prompt: prompt))
@@ -186,7 +229,15 @@ struct GatewayLanguageModelTests {
         let file = content[1]
         #expect(file["type"] as? String == "file")
         #expect(file["mediaType"] as? String == "image/jpeg")
-        #expect(file["data"] as? String == "data:image/jpeg;base64,\(expectedBase64)")
+        let data = try #require(file["data"] as? [String: String])
+        #expect(data == ["type": "data", "data": expectedBase64])
+        let reasoning = try #require((promptArray[1]["content"] as? [[String: Any]])?.first)
+        #expect(reasoning["data"] as? [String: String] == data)
+        let toolResult = try #require((promptArray[2]["content"] as? [[String: Any]])?.first)
+        let output = try #require(toolResult["output"] as? [String: Any])
+        let nested = try #require((output["value"] as? [[String: Any]])?.first)
+        #expect(nested["data"] as? [String: String] == data)
+        #expect(nested["filename"] as? String == "result.png")
     }
 
     @Test("doStream filters gateway raw chunks based on includeRawChunks")
@@ -196,10 +247,10 @@ struct GatewayLanguageModelTests {
         let sseChunks: [String] = [
             #"data: {"type":"stream-start","warnings":[]}"# + "\n\n",
             #"data: {"type":"raw","rawValue":{"id":"test-chunk","object":"chat.completion.chunk"}}"# + "\n\n",
-            #"data: {"type":"text-delta","textDelta":"Hello"}"# + "\n\n",
+            #"data: {"type":"text-delta","id":"text","delta":"Hello"}"# + "\n\n",
             #"data: {"type":"raw","rawValue":{"id":"test-chunk-2","object":"chat.completion.chunk"}}"# + "\n\n",
-            #"data: {"type":"text-delta","textDelta":" world"}"# + "\n\n",
-            #"data: {"type":"finish","finishReason":"stop","usage":{"prompt_tokens":10,"completion_tokens":5}}"# + "\n\n",
+            #"data: {"type":"text-delta","id":"text","delta":" world"}"# + "\n\n",
+            #"data: {"type":"finish","finishReason":{"unified":"stop"},"usage":{"inputTokens":{"total":10},"outputTokens":{"total":5}}}"# + "\n\n",
         ]
 
         let sseData = Data(sseChunks.joined().utf8)
@@ -212,13 +263,13 @@ struct GatewayLanguageModelTests {
         }
 
         let model = makeModel(fetch: fetch)
-        let prompt: LanguageModelV3Prompt = [
-            .user(content: [.text(LanguageModelV3TextPart(text: "Hello"))], providerOptions: nil)
+        let prompt: LanguageModelV4Prompt = [
+            .user(content: [.text(LanguageModelV4TextPart(text: "Hello"))], providerOptions: nil)
         ]
 
         // includeRawChunks = false
         let result = try await model.doStream(options: .init(prompt: prompt, includeRawChunks: false))
-        var parts: [LanguageModelV3StreamPart] = []
+        var parts: [LanguageModelV4StreamPart] = []
         for try await part in result.stream {
             parts.append(part)
         }
@@ -245,12 +296,76 @@ struct GatewayLanguageModelTests {
 
         // includeRawChunks = true
         let resultRaw = try await model.doStream(options: .init(prompt: prompt, includeRawChunks: true))
-        var partsRaw: [LanguageModelV3StreamPart] = []
+        var partsRaw: [LanguageModelV4StreamPart] = []
         for try await part in resultRaw.stream {
             partsRaw.append(part)
         }
 
         #expect(partsRaw.contains(where: { if case .raw = $0 { return true } else { return false } }) == true)
+    }
+
+    @Test("stream demand paces HTTP reads and cancellation releases a pending body read", .timeLimit(.minutes(1)))
+    func streamFlowControl() async throws {
+        let bytes = AsyncThrowingStream<Data, Error>.makeStream()
+        let cancelled = AsyncStream<Void>.makeStream()
+        bytes.continuation.onTermination = { reason in
+            if case .cancelled = reason { cancelled.continuation.yield(()) }
+        }
+        defer { bytes.continuation.finish(); cancelled.continuation.finish() }
+        bytes.continuation.yield(Data(#"data: {"type":"text-delta","id":"text","delta":"first"}"#.utf8) + Data("\n\n".utf8))
+        bytes.continuation.yield(Data(#"data: {"type":"text-delta","id":"text","delta":"second"}"#.utf8) + Data("\n\n".utf8))
+        let source = BodyReader(bytes.stream)
+        let provider = createGateway(settings: .init(apiKey: "key", fetch: { request in
+            FetchResponse(
+                body: .stream(AsyncThrowingStream { try await source.next() }),
+                urlResponse: try httpResponse(for: request, headers: ["Content-Type": "text/event-stream"])
+            )
+        }))
+        let model = try provider.languageModel(modelId: "test-model")
+        let result = try await model.doStream(options: .init(prompt: []))
+        var iterator = result.stream.makeAsyncIterator()
+        #expect(try await iterator.next() == .textDelta(id: "text", delta: "first", providerMetadata: nil))
+        let readAhead = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                var reads = source.readAhead.stream.makeAsyncIterator()
+                return await reads.next() != nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: .milliseconds(50))
+                return false
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? false
+        }
+        #expect(readAhead == false)
+        #expect(try await iterator.next() == .textDelta(id: "text", delta: "second", providerMetadata: nil))
+        let consumer = Task {
+            var remainder = result.stream.makeAsyncIterator()
+            return try await remainder.next()
+        }
+        defer { consumer.cancel() }
+        var pending = source.pending.stream.makeAsyncIterator()
+        _ = await pending.next()
+        consumer.cancel()
+        _ = try? await consumer.value
+        var endings = cancelled.stream.makeAsyncIterator()
+        #expect(await endings.next() != nil)
+    }
+
+    private final class BodyReader: @unchecked Sendable {
+        private var iterator: AsyncThrowingStream<Data, Error>.Iterator
+        private var pulls = 0
+        let readAhead = AsyncStream<Void>.makeStream()
+        let pending = AsyncStream<Void>.makeStream()
+
+        init(_ stream: AsyncThrowingStream<Data, Error>) { iterator = stream.makeAsyncIterator() }
+
+        func next() async throws -> Data? {
+            pulls += 1
+            if pulls == 2 { readAhead.continuation.yield(()) }
+            if pulls == 3 { pending.continuation.yield(()) }
+            return try await iterator.next()
+        }
     }
 
     @Test("doStream converts response-metadata timestamp strings to Date")
@@ -260,7 +375,7 @@ struct GatewayLanguageModelTests {
         let sseChunks: [String] = [
             #"data: {"type":"stream-start","warnings":[]}"# + "\n\n",
             #"data: {"type":"response-metadata","id":"test-id","modelId":"test-model","timestamp":"\#(timestampString)"}"# + "\n\n",
-            #"data: {"type":"finish","finishReason":"stop","usage":{"prompt_tokens":1,"completion_tokens":1}}"# + "\n\n",
+            #"data: {"type":"finish","finishReason":{"unified":"stop"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}}}"# + "\n\n",
         ]
         let sseData = Data(sseChunks.joined().utf8)
 
@@ -270,12 +385,12 @@ struct GatewayLanguageModelTests {
         }
 
         let model = makeModel(fetch: fetch)
-        let prompt: LanguageModelV3Prompt = [
-            .user(content: [.text(LanguageModelV3TextPart(text: "Hello"))], providerOptions: nil)
+        let prompt: LanguageModelV4Prompt = [
+            .user(content: [.text(LanguageModelV4TextPart(text: "Hello"))], providerOptions: nil)
         ]
 
         let result = try await model.doStream(options: .init(prompt: prompt, includeRawChunks: false))
-        var responseMetadata: LanguageModelV3StreamPart?
+        var responseMetadata: LanguageModelV4StreamPart?
         for try await part in result.stream {
             if case .responseMetadata = part {
                 responseMetadata = part

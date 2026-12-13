@@ -136,8 +136,8 @@ struct StreamTextThoughtSignatureContinuationTests {
                     headerFields: ["Content-Type": "text/event-stream"])!
             )
         }
-        let provider = createOpenAICompatibleProvider(settings: .init(
-            baseURL: "https://api.example.com", name: "hanlin-openai-compatible", fetch: fetch
+        let provider = createOpenAICompatible(settings: .init(
+            baseURL: "https://api.example.com", name: "hanlin-openai-compatible", fetch: fetch, preserveGoogleThoughtSignatures: true
         ))
         let model = try provider.languageModel(modelId: "test-model")
         let schema: FlexibleSchema<JSONValue> = FlexibleSchema(jsonSchema(.object([
@@ -160,9 +160,8 @@ struct StreamTextThoughtSignatureContinuationTests {
                 return .value(JSONValue.string("original-reference-result"))
             })
         ]
-        let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
-            model: .v3(model), prompt: "Search, resolve the source, and answer.",
-            tools: tools, stopWhen: [stepCountIs(4)]
+        let result: DefaultStreamTextResult<String, String> = try streamText(
+            model: model, tools: tools, prompt: "Search, resolve the source, and answer.", stopWhen: [isStepCount(4)]
         )
         #expect(try await convertReadableStreamToArray(result.textStream) == ["English and עברית answer."])
         #expect(await capture.toolExecutions() == ["search", "resolve"])

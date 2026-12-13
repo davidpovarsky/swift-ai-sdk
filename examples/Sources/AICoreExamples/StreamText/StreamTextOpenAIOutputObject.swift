@@ -20,13 +20,13 @@ struct StreamTextOpenAIOutputObjectExample: Example {
 
       let result: DefaultStreamTextResult<Release, JSONValue> = try streamText(
         model: openai("gpt-4o"),
-        system: nil,
+        instructions: nil,
         messages: [.user(UserModelMessage(content: .text("Return a JSON object with name, version, and 3 short changes for 'Swift AI SDK'.")))],
-        experimentalOutput: outputSpec,
-        onFinish: { finalStep, _, usage, reason in
-          Logger.section("onFinish")
-          Logger.info("finishReason: \(reason)")
-          Logger.info("tokens: \(usage.totalTokens ?? 0)")
+        output: outputSpec,
+        onEnd: { event in
+          Logger.section("onEnd")
+          Logger.info("finishReason: \(event.finishReason)")
+          Logger.info("tokens: \(event.totalUsage.totalTokens ?? 0)")
         }
       )
 
@@ -35,7 +35,7 @@ struct StreamTextOpenAIOutputObjectExample: Example {
 
       // Access parsed structured output
       do {
-        let release = try await result.experimentalOutput
+        let release = try await result.output
         Logger.section("Parsed Output")
         Logger.info("Release: \(release.name) v\(release.version)")
         for c in release.changes { Logger.info("- \(c)") }

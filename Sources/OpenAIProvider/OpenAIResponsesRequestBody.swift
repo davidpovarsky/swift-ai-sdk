@@ -9,7 +9,7 @@ struct OpenAIResponsesRequestBody: Encodable, Sendable {
     var topP: Double?
     var maxOutputTokens: Int?
     var text: JSONValue?
-    var maxToolCalls: Double?
+    var maxToolCalls: Int?
     var metadata: JSONValue?
     var parallelToolCalls: Bool?
     var previousResponseId: String?
@@ -23,15 +23,16 @@ struct OpenAIResponsesRequestBody: Encodable, Sendable {
     var promptCacheOptions: OpenAIPromptCacheOptions?
     var promptCacheRetention: String?
     var safetyIdentifier: String?
-    var topLogprobs: Double?
+    var topLogprobs: Int?
     var reasoning: JSONValue?
     var truncation: String?
     var contextManagement: [JSONValue]?
     var tools: [JSONValue]?
     var toolChoice: JSONValue?
     var stream: Bool?
+    var nullFields: Set<CodingKeys> = []
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, Sendable {
         case model
         case input
         case temperature
@@ -90,5 +91,8 @@ struct OpenAIResponsesRequestBody: Encodable, Sendable {
         try container.encodeIfPresent(tools, forKey: .tools)
         try container.encodeIfPresent(toolChoice, forKey: .toolChoice)
         try container.encodeIfPresent(stream, forKey: .stream)
+        for key in nullFields {
+            try container.encodeNil(forKey: key)
+        }
     }
 }

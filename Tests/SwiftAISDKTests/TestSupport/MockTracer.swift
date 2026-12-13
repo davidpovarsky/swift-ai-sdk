@@ -13,6 +13,10 @@ final class MockTracer: Tracer, @unchecked Sendable {
         let attributes: Attributes
         let events: [SpanEvent]
         let status: SpanStatusRecord?
+        let spanId: String
+        let parentId: String?
+        let kind: SpanKind
+        let ended: Bool
     }
 
     struct SpanEvent: Equatable, Sendable {
@@ -32,15 +36,23 @@ final class MockTracer: Tracer, @unchecked Sendable {
         private var statusStorage: SpanStatus?
         private let lock = NSLock()
         private let context: SpanContext
-        private let onEnd: (@Sendable (String) -> Void)?
-        private var hasEnded = false
 
-        init(name: String, attributes: Attributes?, onEnd: (@Sendable (String) -> Void)? = nil) {
+        let parentId: String?
+        let kind: SpanKind
+        private var endedStorage = false
+
+        private let onSpanEnd: (@Sendable (String) -> Void)?
+
+        init(name: String, options: SpanOptions?, onSpanEnd: (@Sendable (String) -> Void)? = nil) {
+            self.onSpanEnd = onSpanEnd
             self.name = name
-            self.attributesStorage = attributes ?? [:]
-            self.onEnd = onEnd
-            self.context = SpanContext(traceId: "test-trace-id", spanId: "test-span-id", traceFlags: 0)
+            self.attributesStorage = options?.attributes ?? [:]
+            self.context = SpanContext(traceId: "test-trace-id", spanId: UUID().uuidString, traceFlags: 0)
+            self.parentId = options?.parent?.spanContext().spanId
+            self.kind = options?.kind ?? .internal
         }
+
+        var ended: Bool { withLock { endedStorage } }
 
         var attributes: Attributes {
             withLock { attributesStorage }
@@ -99,12 +111,8 @@ final class MockTracer: Tracer, @unchecked Sendable {
         }
 
         func end() {
-            let shouldNotify = withLock {
-                guard !hasEnded else { return false }
-                hasEnded = true
-                return true
-            }
-            if shouldNotify { onEnd?(name) }
+            withLock { endedStorage = true }
+            onSpanEnd?(name)
         }
 
         func isRecording() -> Bool {
@@ -146,14 +154,18 @@ final class MockTracer: Tracer, @unchecked Sendable {
                     name: span.name,
                     attributes: span.attributes,
                     events: span.events.map { event in SpanEvent(name: event.name, attributes: event.attributes) },
-                    status: span.status.map { SpanStatusRecord(code: $0.code, message: $0.message) }
+                    status: span.status.map { SpanStatusRecord(code: $0.code, message: $0.message) },
+                    spanId: span.spanContext().spanId,
+                    parentId: span.parentId,
+                    kind: span.kind,
+                    ended: span.ended
                 )
             }
         }
     }
 
     func startSpan(name: String, options: SpanOptions?) -> any Span {
-        let span = MockSpan(name: name, attributes: options?.attributes, onEnd: onSpanEnd)
+        let span = MockSpan(name: name, options: options, onSpanEnd: onSpanEnd)
         withLock {
             spans.append(span)
         }
@@ -165,7 +177,7 @@ final class MockTracer: Tracer, @unchecked Sendable {
         options: SpanOptions?,
         _ fn: @Sendable (any Span) async throws -> T
     ) async rethrows -> T {
-        let span = MockSpan(name: name, attributes: options?.attributes, onEnd: onSpanEnd)
+        let span = MockSpan(name: name, options: options, onSpanEnd: onSpanEnd)
         withLock {
             spans.append(span)
         }

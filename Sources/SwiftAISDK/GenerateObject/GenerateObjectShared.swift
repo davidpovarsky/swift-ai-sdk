@@ -8,35 +8,31 @@ import AISDKProviderUtils
  Port of `@ai-sdk/ai/src/generate-object` shared utilities.
  */
 func makeGenerateObjectPrompt(
-    system: String?,
+    instructions: Instructions?,
     prompt: String?,
-    messages: [ModelMessage]?
+    messages: [ModelMessage]?,
+    allowSystemInMessages: Bool?
 ) throws -> Prompt {
     if prompt != nil, messages != nil {
         throw InvalidPromptError(
-            prompt: "Prompt(system: \(system ?? "nil"), prompt: \(prompt ?? "nil"), messages: provided)",
+            prompt: "Prompt(instructions: \(String(describing: instructions)), prompt: \(prompt ?? "nil"), messages: provided)",
             message: "Provide either `prompt` or `messages`, not both."
         )
     }
 
-    if let prompt {
-        return Prompt.text(prompt, system: system)
-    }
-
-    if let messages {
-        return Prompt.messages(messages, system: system)
+    if prompt != nil || messages != nil {
+        return Prompt(
+            instructions: instructions,
+            allowSystemInMessages: allowSystemInMessages,
+            prompt: prompt.map(PromptContent.text),
+            messages: messages
+        )
     }
 
     throw InvalidPromptError(
-        prompt: "Prompt(system: \(system ?? "nil"))",
+        prompt: "Prompt(instructions: \(String(describing: instructions)))",
         message: "Either `prompt` or `messages` must be provided."
     )
-}
-
-func convertGenerateObjectRequestMetadata(
-    _ info: LanguageModelV3RequestInfo?
-) -> LanguageModelRequestMetadata {
-    convertGenerateObjectRequestBody(info?.body)
 }
 
 func convertGenerateObjectRequestMetadata(
@@ -86,16 +82,4 @@ func convertGenerateObjectResponseBody(_ body: Any?) -> JSONValue? {
     }
 
     return try? jsonValue(from: body)
-}
-
-func encodeGenerateObjectTelemetryValue<ResultValue>(_ value: ResultValue) -> String? {
-    if let jsonValue = value as? JSONValue {
-        return encodeJSONValueForTelemetry(jsonValue)
-    }
-
-    if let converted = try? jsonValue(from: value) {
-        return encodeJSONValueForTelemetry(converted)
-    }
-
-    return nil
 }

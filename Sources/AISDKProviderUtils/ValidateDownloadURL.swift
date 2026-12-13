@@ -1,6 +1,18 @@
 import Foundation
 
-/// Validates that a URL is safe to download from.
+/**
+ Validates that a URL is safe to download from, blocking private and internal
+ targets.
+
+ This performs string and literal-IP checks only; a hostname is not resolved here.
+ The default download transport additionally resolves hostnames and rejects any
+ private address before connecting (`validateResolvedDownloadHost`), but that check
+ is not pinned to the connection: it gives no guarantee against DNS rebinding.
+ As upstream states for runtimes without connect-time DNS validation, constrain
+ egress at the network layer when handling untrusted URLs.
+
+ Port of `@ai-sdk/provider-utils/src/validate-download-url.ts`.
+ */
 public func validateDownloadUrl(_ url: String) throws {
     guard let parsed = URL(string: url), let scheme = parsed.scheme else {
         throw DownloadError(url: url, message: "Invalid URL: \(url)")
@@ -52,6 +64,102 @@ public func validateDownloadUrl(_ url: String) throws {
             )
         }
         return
+    }
+}
+
+/**
+ Validates an address returned by DNS for `hostname`.
+
+ Port of `validateDownloadAddress` from `@ai-sdk/provider-utils/src/validate-download-url.ts`.
+ */
+func validateDownloadAddress(address: String, family: Int32, hostname: String) throws {
+    let isUnsafe: Bool
+    switch family {
+    case AF_INET:
+        let parts = address.split(separator: ".", omittingEmptySubsequences: false)
+        let octets = parts.compactMap { Int($0) }.filter { (0...255).contains($0) }
+        isUnsafe = parts.count != 4 || octets.count != 4 || isPrivateIPv4(octets)
+    case AF_INET6:
+        isUnsafe = isPrivateIPv6(address)
+    default:
+        isUnsafe = true
+    }
+
+    if isUnsafe {
+        throw DownloadError(
+            url: hostname,
+            message: "Hostname \(hostname) resolved to disallowed IP address \(address)"
+        )
+    }
+}
+
+/**
+ Resolves the hostname of `url` and rejects it when any resolved address is private.
+
+ Closes a hostname that statically resolves to an internal address. The socket is
+ not pinned to the checked addresses, so this is no guarantee against DNS rebinding.
+ Literal IPs and `data:` URLs are left to `validateDownloadUrl`.
+ */
+func validateResolvedDownloadHost(_ url: String) async throws {
+    guard let parsed = URL(string: url),
+          let scheme = parsed.scheme?.lowercased(),
+          scheme == "http" || scheme == "https",
+          let host = parsed.host?.lowercased().trimmingTrailingDots(),
+          !host.isEmpty,
+          parseIPv4Literal(host) == nil,
+          !host.contains(":")
+    else {
+        return
+    }
+
+    let addresses = try await resolveHostAddresses(host, url: url)
+    guard !addresses.isEmpty else {
+        throw DownloadError(url: url, message: "Hostname \(host) did not resolve to an address")
+    }
+    for (address, family) in addresses {
+        try validateDownloadAddress(address: address, family: family, hostname: host)
+    }
+}
+
+private func resolveHostAddresses(_ host: String, url: String) async throws -> [(String, Int32)] {
+    // getaddrinfo blocks; keep it off the cooperative thread pool.
+    try await withCheckedThrowingContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async {
+            var hints = addrinfo()
+            hints.ai_family = AF_UNSPEC
+            hints.ai_socktype = SOCK_STREAM
+
+            var result: UnsafeMutablePointer<addrinfo>?
+            let status = getaddrinfo(host, nil, &hints, &result)
+            guard status == 0 else {
+                let message = String(cString: gai_strerror(status))
+                continuation.resume(throwing: DownloadError(
+                    url: url,
+                    message: "Failed to resolve hostname \(host): \(message)"
+                ))
+                return
+            }
+            defer { freeaddrinfo(result) }
+
+            var addresses: [(String, Int32)] = []
+            var cursor = result
+            while let info = cursor {
+                var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(
+                    info.pointee.ai_addr,
+                    info.pointee.ai_addrlen,
+                    &buffer,
+                    socklen_t(buffer.count),
+                    nil,
+                    0,
+                    NI_NUMERICHOST
+                ) == 0 {
+                    addresses.append((String(cString: buffer), info.pointee.ai_family))
+                }
+                cursor = info.pointee.ai_next
+            }
+            continuation.resume(returning: addresses)
+        }
     }
 }
 
@@ -131,9 +239,14 @@ private func isPrivateIPv4(_ parts: [Int]) -> Bool {
     if a == 169 && b == 254 { return true }
     if a == 172 && (16...31).contains(b) { return true }
     if a == 192 && b == 0 && c == 0 { return true }
+    // 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 (documentation)
+    if a == 192 && b == 0 && c == 2 { return true }
     if a == 192 && b == 168 { return true }
     if a == 198 && (b == 18 || b == 19) { return true }
-    if a >= 240 { return true }
+    if a == 198 && b == 51 && c == 100 { return true }
+    if a == 203 && b == 0 && c == 113 { return true }
+    // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved, incl. broadcast)
+    if a >= 224 { return true }
 
     return false
 }
@@ -197,6 +310,9 @@ private func isPrivateIPv6(_ ip: String) -> Bool {
     if (groups[0] & 0xffc0) == 0xfe80 { return true }
     if (groups[0] & 0xffc0) == 0xfec0 { return true }
     if (groups[0] & 0xff00) == 0xff00 { return true }
+    // 2001:db8::/32 and 3fff::/20 (documentation)
+    if groups[0] == 0x2001 && groups[1] == 0x0db8 { return true }
+    if groups[0] == 0x3fff && (groups[1] & 0xf000) == 0 { return true }
 
     let embedsIPv4 =
         topZero(6) ||

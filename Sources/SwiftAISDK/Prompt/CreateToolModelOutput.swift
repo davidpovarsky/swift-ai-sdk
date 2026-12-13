@@ -3,57 +3,20 @@ import AISDKProvider
 import AISDKProviderUtils
 
 /**
- Creates a tool result output in the LanguageModel V3 format.
+ Creates the tool result output sent to the model.
 
- Port of `@ai-sdk/ai/src/prompt/create-tool-model-output.ts`.
-
- Handles different output modes:
- - `errorMode: .text` → converts output to error-text with string message
- - `errorMode: .json` → converts output to error-json with JSON value
- - `errorMode: .none` → normal result handling:
-   - Uses tool.toModelOutput() if available
-   - String output → text result
-   - Other types → json result
-
- - Parameters:
-   - output: The tool execution output (can be any type)
-   - tool: Optional Tool instance with custom toModelOutput transformer
-   - errorMode: How to handle the output (`.none`, `.text`, `.json`)
- - Returns: A LanguageModelV3ToolResultOutput ready for the model
-
- ## Example
- ```swift
- // Error text mode
- createToolModelOutput(
-     output: "Connection failed",
-     tool: nil,
-     errorMode: .text
- )
- // → .errorText(value: "Connection failed")
-
- // Normal string output
- createToolModelOutput(
-     output: "Success",
-     tool: nil,
-     errorMode: .none
- )
- // → .text(value: "Success")
-
- // Normal JSON output
- createToolModelOutput(
-     output: ["result": "success", "code": 200],
-     tool: nil,
-     errorMode: .none
- )
- // → .json(value: JSONValue object)
- ```
+ Port of `@ai-sdk/ai/src/prompt/create-tool-model-output.ts`: `.text` and
+ `.json` error modes produce error outputs; otherwise the tool's
+ `toModelOutput` decides, and without it a string becomes text and any other
+ value JSON.
  */
 public func createToolModelOutput(
+    toolCallId: String,
+    input: JSONValue,
     output: Any?,
     tool: Tool?,
     errorMode: ToolOutputErrorMode
-) -> LanguageModelV3ToolResultOutput {
-    // Handle error modes first (priority over tool.toModelOutput)
+) async throws -> ToolResultOutput {
     switch errorMode {
     case .text:
         return .errorText(value: AISDKProvider.getErrorMessage(output))
@@ -63,17 +26,17 @@ public func createToolModelOutput(
         break
     }
 
-    // If tool has custom toModelOutput, use it
-    // Swift adaptation: convert Any? → JSONValue before calling toModelOutput
-    // TypeScript: tool.toModelOutput(output: unknown)
-    // Swift: tool.toModelOutput(JSONValue) due to type safety
-    if let tool = tool, let toModelOutput = tool.toModelOutput {
-        let jsonOutput = toJSONValue(output)
-        return toModelOutput(jsonOutput)
+    if let toModelOutput = tool?.toModelOutput {
+        return try await toModelOutput(
+            ToolModelOutputOptions(toolCallId: toolCallId, input: input, output: toJSONValue(output))
+        )
     }
 
-    // Default handling: string → text, other → json.
+    // Swift tool outputs are JSON, so a JSON string is the upstream `typeof output === 'string'` case.
     if let stringOutput = output as? String {
+        return .text(value: stringOutput)
+    }
+    if case .string(let stringOutput)? = output as? JSONValue {
         return .text(value: stringOutput)
     }
 

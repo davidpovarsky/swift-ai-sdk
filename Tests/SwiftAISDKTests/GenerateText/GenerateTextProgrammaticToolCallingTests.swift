@@ -61,7 +61,7 @@ struct GenerateTextProgrammaticToolCallingTests {
             ])
         ))
 
-        let factory = createProviderToolFactoryWithOutputSchema(
+        let factory = createProviderExecutedToolFactory(
             id: "anthropic.code_execution_20250825",
             name: "code_execution",
             inputSchema: inputSchema,
@@ -69,7 +69,7 @@ struct GenerateTextProgrammaticToolCallingTests {
             supportsDeferredResults: true
         )
 
-        return factory(ProviderToolFactoryWithOutputSchemaOptions(args: [:]))
+        return factory(ProviderExecutedToolFactoryOptions(args: [:]))
     }
 
     private func rollDieTool(executions: LockedValue<[String]>) -> Tool {
@@ -107,12 +107,12 @@ struct GenerateTextProgrammaticToolCallingTests {
 
     @Test("5 steps: provider tool triggers client tool across multiple turns (dice game fixture)")
     func diceGameFixture() async throws {
-        let usage = LanguageModelV3Usage(inputTokens: .init(total: 1), outputTokens: .init(total: 1))
+        let usage = LanguageModelV4Usage(inputTokens: .init(total: 1), outputTokens: .init(total: 1))
         let onStepProviderMetadata = LockedValue(initial: [ProviderMetadata?]())
         let onStepFinishReasons = LockedValue(initial: [FinishReason]())
-        let onFinishEvent = LockedValue(initial: Optional<GenerateTextFinishEvent>.none)
+        let onFinishEvent = LockedValue(initial: Optional<GenerateTextEndEvent>.none)
 
-        let step1 = LanguageModelV3GenerateResult(
+        let step1 = LanguageModelV4GenerateResult(
             content: [
                 .text(.init(text: "I'll help you simulate this dice game between two players!")),
                 .toolCall(.init(
@@ -137,7 +137,7 @@ struct GenerateTextProgrammaticToolCallingTests {
             providerMetadata: containerProviderMetadata
         )
 
-        let step2 = LanguageModelV3GenerateResult(
+        let step2 = LanguageModelV4GenerateResult(
             content: [
                 .toolCall(.init(
                     toolCallId: "toolu_01UvVQ2xwA6preZppeajCkYK",
@@ -155,7 +155,7 @@ struct GenerateTextProgrammaticToolCallingTests {
             providerMetadata: containerProviderMetadata
         )
 
-        let step3 = LanguageModelV3GenerateResult(
+        let step3 = LanguageModelV4GenerateResult(
             content: [
                 .toolCall(.init(
                     toolCallId: "toolu_01T7Upuuv8C71nq7DZ9ZPNQW",
@@ -173,7 +173,7 @@ struct GenerateTextProgrammaticToolCallingTests {
             providerMetadata: containerProviderMetadata
         )
 
-        let step4 = LanguageModelV3GenerateResult(
+        let step4 = LanguageModelV4GenerateResult(
             content: [
                 .toolCall(.init(
                     toolCallId: "toolu_01DiUBRds64sNajVPTZRrDSM",
@@ -199,7 +199,7 @@ struct GenerateTextProgrammaticToolCallingTests {
             "content": .array([]),
         ])
 
-        let step5 = LanguageModelV3GenerateResult(
+        let step5 = LanguageModelV4GenerateResult(
             content: [
                 .toolResult(.init(
                     toolCallId: codeExecutionToolCallId,
@@ -212,7 +212,7 @@ struct GenerateTextProgrammaticToolCallingTests {
             usage: usage
         )
 
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             provider: "anthropic",
             modelId: "claude-sonnet-4-5-20250929",
             doGenerate: .array([step1, step2, step3, step4, step5])
@@ -226,11 +226,11 @@ struct GenerateTextProgrammaticToolCallingTests {
             "rollDie": rollDieTool(executions: executions),
         ]
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             tools: tools,
             prompt: "Play a dice game between two players.",
-            stopWhen: [stepCountIs(10)],
+            stopWhen: [isStepCount(10)],
             prepareStep: { options in
                 prepareStepCalls.withValue { $0.append(options.stepNumber) }
 
@@ -252,11 +252,11 @@ struct GenerateTextProgrammaticToolCallingTests {
                     ]
                 ])
             },
-            onStepFinish: { stepResult in
+            onStepEnd: { stepResult in
                 onStepProviderMetadata.withValue { $0.append(stepResult.providerMetadata) }
                 onStepFinishReasons.withValue { $0.append(stepResult.finishReason) }
             },
-            onFinish: { event in
+            onEnd: { event in
                 onFinishEvent.withValue { $0 = event }
             }
         )
@@ -292,8 +292,9 @@ struct GenerateTextProgrammaticToolCallingTests {
         // Final step prompt should include all prior response messages.
         #expect(model.doGenerateCalls[4].prompt.count == 9)
 
-        #expect(result.toolCalls.isEmpty)
-        #expect(result.toolResults.count == 1)
+        #expect(result.finalStep.toolCalls.isEmpty)
+        #expect(result.finalStep.toolResults.count == 1)
+        #expect(result.toolResults.count == result.steps.reduce(0) { $0 + $1.toolResults.count })
 
         // rollDie should have been executed for every client tool call.
         let recordedExecutions = executions.withValue { $0 }
@@ -301,10 +302,11 @@ struct GenerateTextProgrammaticToolCallingTests {
         #expect(recordedExecutions.filter { $0 == "player1" }.count == 4)
         #expect(recordedExecutions.filter { $0 == "player2" }.count == 4)
 
-        // Final content should contain the deferred provider tool result and final text.
-        #expect(result.content.count == 2)
-        if result.content.count == 2 {
-            if case .toolResult(let toolResult, _) = result.content[0],
+        // The final step's content holds the deferred provider tool result and final text.
+        let finalContent = result.finalStep.content
+        #expect(finalContent.count == 2)
+        if finalContent.count == 2 {
+            if case .toolResult(let toolResult, _) = finalContent[0],
                case .static(let staticResult) = toolResult {
                 #expect(staticResult.toolCallId == codeExecutionToolCallId)
                 #expect(staticResult.toolName == "code_execution")
@@ -315,16 +317,17 @@ struct GenerateTextProgrammaticToolCallingTests {
                 Issue.record("Expected provider tool result as first content part.")
             }
 
-            if case .text(let text, _) = result.content[1] {
+            if case .text(let text, _, _) = finalContent[1] {
                 #expect(text == "**Game Over!**")
             } else {
                 Issue.record("Expected final text as second content part.")
             }
         }
 
-        // Response messages should contain all assistant/tool messages from all steps.
-        #expect(result.response.messages.count == 9)
-        if let lastResponseMessage = result.response.messages.last {
+        // Response messages of all steps; the final step response holds only its own message.
+        #expect(result.responseMessages.count == 9)
+        #expect(result.response.messages.count == 1)
+        if let lastResponseMessage = result.responseMessages.last {
             if case .assistant(let assistantMessage) = lastResponseMessage,
                case .parts(let parts) = assistantMessage.content {
                 #expect(parts.count == 2)
@@ -370,8 +373,8 @@ struct GenerateTextProgrammaticToolCallingTests {
         let finishEvent = try #require(onFinishEvent.withValue { $0 })
         #expect(finishEvent.finishReason == .stop)
         #expect(finishEvent.steps.count == 5)
-        #expect(finishEvent.response.messages.count == 9)
-        #expect(finishEvent.toolCalls.isEmpty)
-        #expect(finishEvent.toolResults.count == 1)
+        #expect(finishEvent.responseMessages.count == 9)
+        #expect(finishEvent.finalStep.toolCalls.isEmpty)
+        #expect(finishEvent.finalStep.toolResults.count == 1)
     }
 }

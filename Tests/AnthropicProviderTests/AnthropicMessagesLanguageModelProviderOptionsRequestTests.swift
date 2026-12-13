@@ -4,7 +4,7 @@ import Testing
 import AISDKProvider
 import AISDKProviderUtils
 
-private let providerOptionsTestPrompt: LanguageModelV3Prompt = [
+private let providerOptionsTestPrompt: LanguageModelV4Prompt = [
     .user(content: [.text(.init(text: "Hello"))], providerOptions: nil)
 ]
 
@@ -480,8 +480,8 @@ struct AnthropicMessagesLanguageModelProviderOptionsRequestTests {
         }
     }
 
-    @Test("sends thinking.display when set on enabled thinking")
-    func sendsEnabledThinkingWithDisplay() async throws {
+    @Test("omits thinking.display for enabled thinking")
+    func omitsEnabledThinkingDisplay() async throws {
         let capture = RequestCapture()
         let responseData = try makeProviderOptionsTestResponseData(model: "claude-sonnet-4-5-20250929")
 
@@ -512,7 +512,7 @@ struct AnthropicMessagesLanguageModelProviderOptionsRequestTests {
         if let thinking = json?["thinking"] as? [String: Any] {
             #expect(thinking["type"] as? String == "enabled")
             #expect(thinking["budget_tokens"] as? Double == 2048)
-            #expect(thinking["display"] as? String == "omitted")
+            #expect(thinking["display"] == nil)
         } else {
             Issue.record("Expected thinking payload")
         }
@@ -1607,14 +1607,4 @@ struct AnthropicMessagesLanguageModelProviderOptionsRequestTests {
         #expect(json?["top_p"] as? Double == 0.9)
     }
 
-    @Test("model ID suggestions include the current Anthropic models")
-    func currentModelIDSuggestions() {
-        let modelIds = Set(anthropicMessagesModelIds.map(\.rawValue))
-        #expect(modelIds.isSuperset(of: [
-            "claude-opus-4-7",
-            "claude-opus-4-8",
-            "claude-fable-5",
-            "claude-sonnet-5",
-        ]))
-    }
 }

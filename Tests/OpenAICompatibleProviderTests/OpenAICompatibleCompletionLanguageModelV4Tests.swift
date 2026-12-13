@@ -4,7 +4,7 @@ import Testing
 @testable import AISDKProviderUtils
 @testable import OpenAICompatibleProvider
 
-@Suite("OpenAICompatibleCompletionLanguageModelV4")
+@Suite("OpenAICompatibleCompletionLanguageModel")
 struct OpenAICompatibleCompletionLanguageModelV4Tests {
     private let prompt: LanguageModelV4Prompt = [
         .user(
@@ -410,12 +410,12 @@ struct OpenAICompatibleCompletionLanguageModelV4Tests {
                 "code": .null
             ])
         ])))
-        #expect(parts.dropFirst(2).first == .error(error: .object([
+        #expect(parts.dropFirst(2).first == .error(error: .value(.object([
             "message": .string("Test error"),
             "type": .string("server_error"),
             "param": .null,
             "code": .null
-        ])))
+        ]))))
 
         guard case let .finish(finishReason, usage, providerMetadata) = parts.last else {
             Issue.record("Missing V4 error finish")
@@ -466,7 +466,7 @@ struct OpenAICompatibleCompletionLanguageModelV4Tests {
     @Test("direct V4 completion model exposes configured supported URLs")
     func directV4CompletionModelExposesSupportedUrls() async throws {
         let pattern = try NSRegularExpression(pattern: #"^https://files\.example/"#)
-        let model = OpenAICompatibleCompletionLanguageModelV4(
+        let model = OpenAICompatibleCompletionLanguageModel(
             modelId: .init(rawValue: "gpt-3.5-turbo-instruct"),
             config: .init(
                 provider: "test-provider.completion",

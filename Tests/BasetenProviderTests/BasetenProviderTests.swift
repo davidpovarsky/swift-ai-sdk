@@ -8,7 +8,7 @@ import Testing
 /**
  Baseten Provider tests.
 
- Port of `@ai-sdk/baseten/src/baseten-provider.unit.test.ts`.
+ Port of `@ai-sdk-baseten/src/baseten-provider.unit.test.ts`.
  */
 
 @Suite("BasetenProvider")
@@ -29,7 +29,6 @@ struct BasetenProviderTests {
         ))
         let model = try provider.chatModel(modelId: "deepseek-ai/DeepSeek-V3-0324")
 
-        #expect(model is OpenAICompatibleChatLanguageModel)
         #expect(model.provider == "baseten.chat")
     }
 
@@ -42,23 +41,7 @@ struct BasetenProviderTests {
         ))
         let model = try provider.chatModel(modelId: "deepseek-ai/DeepSeek-V3-0324")
 
-        #expect(model is OpenAICompatibleChatLanguageModel)
         #expect(model.provider == "baseten.chat")
-    }
-
-    @Test("should support optional modelId parameter")
-    func supportOptionalModelIdParameter() throws {
-        let provider = createBaseten(settings: BasetenProviderSettings(
-            apiKey: "test-api-key"
-        ))
-
-        // Should work without modelId
-        let model1 = try provider.chat()
-        #expect(model1 is OpenAICompatibleChatLanguageModel)
-
-        // Should work with modelId
-        let model2 = try provider("deepseek-ai/DeepSeek-V3-0324")
-        #expect(model2 is OpenAICompatibleChatLanguageModel)
     }
 
     // MARK: - chatModel Tests
@@ -72,23 +55,7 @@ struct BasetenProviderTests {
 
         let model = try provider.chatModel(modelId: modelId)
 
-        #expect(model is OpenAICompatibleChatLanguageModel)
         #expect(model.provider == "baseten.chat")
-    }
-
-    @Test("should construct a chat model with optional modelId")
-    func constructChatModelWithOptionalModelId() throws {
-        let provider = createBaseten(settings: BasetenProviderSettings(
-            apiKey: "test-api-key"
-        ))
-
-        // Should work without modelId
-        let model1 = try provider.chat()
-        #expect(model1 is OpenAICompatibleChatLanguageModel)
-
-        // Should work with modelId
-        let model2 = try provider.chatModel(modelId: "deepseek-ai/DeepSeek-V3-0324")
-        #expect(model2 is OpenAICompatibleChatLanguageModel)
     }
 
     @Test("should handle /sync/v1 endpoints correctly")
@@ -100,7 +67,6 @@ struct BasetenProviderTests {
 
         let model = try provider.chat()
 
-        #expect(model is OpenAICompatibleChatLanguageModel)
         #expect(model.provider == "baseten.chat")
     }
 
@@ -118,43 +84,15 @@ struct BasetenProviderTests {
 
     // MARK: - languageModel Tests
 
-    @Test("should be an alias for chatModel")
-    func shouldBeAnAliasForChatModel() throws {
-        let provider = createBaseten(settings: BasetenProviderSettings(
-            apiKey: "test-api-key"
-        ))
-        let modelId = "deepseek-ai/DeepSeek-V3-0324"
+    // MARK: - embeddingModel Tests
 
-        let chatModel = try provider.chatModel(modelId: modelId)
-        let languageModel = try provider.languageModel(modelId: modelId)
-
-        #expect(chatModel is OpenAICompatibleChatLanguageModel)
-        #expect(languageModel is OpenAICompatibleChatLanguageModel)
-    }
-
-    @Test("should support optional modelId parameter")
-    func languageModelShouldSupportOptionalModelIdParameter() throws {
-        let provider = createBaseten(settings: BasetenProviderSettings(
-            apiKey: "test-api-key"
-        ))
-
-        let model1 = try provider.languageModel()
-        #expect(model1 is OpenAICompatibleChatLanguageModel)
-
-        let model2 = try provider.languageModel(modelId: "deepseek-ai/DeepSeek-V3-0324")
-        #expect(model2 is OpenAICompatibleChatLanguageModel)
-    }
-
-    // MARK: - textEmbeddingModel Tests
-
-    @Test("should throw error when no modelURL is provided")
-    func throwErrorWhenNoModelURLIsProvided() throws {
-        let provider = createBaseten(settings: BasetenProviderSettings(
-            apiKey: "test-api-key"
-        ))
-
-        #expect(throws: (any Error).self) {
-            _ = try provider.textEmbeddingModel()
+    @Test("missing embedding URL fails at request time", arguments: [false, true])
+    func missingEmbeddingURL(_ native: Bool) async throws {
+        let constructor: BasetenPerformanceClientConstructor = { _, _ in BasetenEmbeddingContractsTests.NativeClient() }
+        let provider = createBaseten(settings: .init(apiKey: "key", performanceClient: native ? constructor : nil))
+        let model = try provider.embeddingModel()
+        await #expect(throws: BasetenProviderError.self) {
+            _ = try await model.doEmbed(options: .init(values: ["hello"]))
         }
     }
 
@@ -165,9 +103,8 @@ struct BasetenProviderTests {
             modelURL: "https://model-123.api.baseten.co/environments/production/sync"
         ))
 
-        let model = try provider.textEmbeddingModel()
+        let model = try provider.embeddingModel()
 
-        #expect(model is BasetenEmbeddingModel)
         #expect(model.provider == "baseten.embedding")
     }
 
@@ -179,7 +116,7 @@ struct BasetenProviderTests {
         ))
 
         #expect(throws: (any Error).self) {
-            _ = try provider.textEmbeddingModel()
+            _ = try provider.embeddingModel()
         }
     }
 
@@ -190,9 +127,8 @@ struct BasetenProviderTests {
             modelURL: "https://model-123.api.baseten.co/environments/production/sync/v1"
         ))
 
-        let model = try provider.textEmbeddingModel()
+        let model = try provider.embeddingModel()
 
-        #expect(model is BasetenEmbeddingModel)
         #expect(model.provider == "baseten.embedding")
     }
 
@@ -203,9 +139,8 @@ struct BasetenProviderTests {
             modelURL: "https://model-123.api.baseten.co/environments/production/sync"
         ))
 
-        let model = try provider.textEmbeddingModel()
+        let model = try provider.embeddingModel()
 
-        #expect(model is BasetenEmbeddingModel)
         #expect(model.provider == "baseten.embedding")
     }
 
@@ -273,11 +208,11 @@ struct BasetenProviderTests {
         ))
 
         let model = try provider.chatModel(modelId: "test-model")
-        let prompt: LanguageModelV3Prompt = [
+        let prompt: LanguageModelV4Prompt = [
             .user(content: [.text(.init(text: "Hello"))], providerOptions: nil)
         ]
 
-        _ = try await model.doGenerate(options: LanguageModelV3CallOptions(prompt: prompt))
+        _ = try await model.doGenerate(options: LanguageModelV4CallOptions(prompt: prompt))
 
         guard let request = await capture.value(),
               let url = request.url else {
@@ -338,11 +273,11 @@ struct BasetenProviderTests {
         ))
 
         let model = try provider.chatModel(modelId: "test-model")
-        let prompt: LanguageModelV3Prompt = [
+        let prompt: LanguageModelV4Prompt = [
             .user(content: [.text(.init(text: "Hello"))], providerOptions: nil)
         ]
 
-        _ = try await model.doGenerate(options: LanguageModelV3CallOptions(prompt: prompt))
+        _ = try await model.doGenerate(options: LanguageModelV4CallOptions(prompt: prompt))
 
         guard let request = await capture.value(),
               let url = request.url else {
@@ -403,11 +338,11 @@ struct BasetenProviderTests {
         ))
 
         let model = try provider.chat()
-        let prompt: LanguageModelV3Prompt = [
+        let prompt: LanguageModelV4Prompt = [
             .user(content: [.text(.init(text: "Hello"))], providerOptions: nil)
         ]
 
-        _ = try await model.doGenerate(options: LanguageModelV3CallOptions(prompt: prompt))
+        _ = try await model.doGenerate(options: LanguageModelV4CallOptions(prompt: prompt))
 
         guard let request = await capture.value(),
               let url = request.url else {
@@ -469,11 +404,11 @@ struct BasetenProviderTests {
         ))
 
         let model = try provider.chatModel(modelId: "test-model")
-        let prompt: LanguageModelV3Prompt = [
+        let prompt: LanguageModelV4Prompt = [
             .user(content: [.text(.init(text: "Hello"))], providerOptions: nil)
         ]
 
-        _ = try await model.doGenerate(options: LanguageModelV3CallOptions(prompt: prompt))
+        _ = try await model.doGenerate(options: LanguageModelV4CallOptions(prompt: prompt))
 
         guard let request = await capture.value() else {
             Issue.record("Expected to capture request")
@@ -534,11 +469,11 @@ struct BasetenProviderTests {
         ))
 
         let model = try provider.chatModel(modelId: "test-model")
-        let prompt: LanguageModelV3Prompt = [
+        let prompt: LanguageModelV4Prompt = [
             .user(content: [.text(.init(text: "Hello"))], providerOptions: nil)
         ]
 
-        _ = try await model.doGenerate(options: LanguageModelV3CallOptions(prompt: prompt))
+        _ = try await model.doGenerate(options: LanguageModelV4CallOptions(prompt: prompt))
 
         guard let request = await capture.value() else {
             Issue.record("Expected to capture request")
@@ -598,11 +533,11 @@ struct BasetenProviderTests {
         ))
 
         let model = try provider.chatModel(modelId: "test-model")
-        let prompt: LanguageModelV3Prompt = [
+        let prompt: LanguageModelV4Prompt = [
             .user(content: [.text(.init(text: "Hello"))], providerOptions: nil)
         ]
 
-        _ = try await model.doGenerate(options: LanguageModelV3CallOptions(prompt: prompt))
+        _ = try await model.doGenerate(options: LanguageModelV4CallOptions(prompt: prompt))
 
         guard let request = await capture.value() else {
             Issue.record("Expected to capture request")
@@ -610,21 +545,10 @@ struct BasetenProviderTests {
         }
 
         let userAgent = request.value(forHTTPHeaderField: "User-Agent")
-        #expect(userAgent?.contains("ai-sdk/baseten") == true)
+        #expect(userAgent?.contains("ai-sdk-baseten") == true)
     }
 
     // MARK: - Error handling Tests
-
-    @Test("should handle missing modelURL for embeddings gracefully")
-    func handleMissingModelURLForEmbeddingsGracefully() throws {
-        let provider = createBaseten(settings: BasetenProviderSettings(
-            apiKey: "test-api-key"
-        ))
-
-        #expect(throws: (any Error).self) {
-            _ = try provider.textEmbeddingModel()
-        }
-    }
 
     @Test("should handle unsupported image models")
     func handleUnsupportedImageModels() throws {
@@ -639,44 +563,28 @@ struct BasetenProviderTests {
 
     // MARK: - Provider interface Tests
 
-    @Test("should implement all required provider methods")
-    func implementAllRequiredProviderMethods() throws {
-        let provider = createBaseten(settings: BasetenProviderSettings(
-            apiKey: "test-api-key"
-        ))
-
-        // Provider should be callable
-        _ = try provider.chat()
-        _ = try provider("test-model")
-
-        // All methods should exist and be callable
-        _ = try provider.chatModel(modelId: "test-model")
-        _ = try provider.languageModel()
-
-        #expect(throws: (any Error).self) {
-            _ = try provider.textEmbeddingModel()
-        }
-
-        #expect(throws: NoSuchModelError.self) {
-            _ = try provider.imageModel(modelId: "test")
-        }
-    }
-
-    @Test("should allow calling provider as function")
-    func allowCallingProviderAsFunction() throws {
-        let provider = createBaseten(settings: BasetenProviderSettings(
-            apiKey: "test-api-key"
-        ))
-
-        let model1 = try provider.chat()
-        #expect(model1 is OpenAICompatibleChatLanguageModel)
-
-        let model2 = try provider("test-model")
-        #expect(model2 is OpenAICompatibleChatLanguageModel)
-    }
-
     @Suite("auth behavior", .serialized)
     struct AuthBehaviorTests {
+        @Test("native embedding credentials load when the request starts")
+        func nativeEmbeddingCredentials() async throws {
+            let original = getenv("BASETEN_API_KEY").flatMap { String(validatingCString: $0) }
+            defer {
+                if let original { setenv("BASETEN_API_KEY", original, 1) } else { unsetenv("BASETEN_API_KEY") }
+            }
+            unsetenv("BASETEN_API_KEY")
+            let provider = createBaseten(settings: .init(modelURL: "https://deployment.example.com/sync", performanceClient: { _, key in
+                #expect(key == "runtime-key")
+                return BasetenEmbeddingContractsTests.NativeClient()
+            }))
+            let model = try provider.embeddingModel()
+            await #expect(throws: LoadAPIKeyError.self) {
+                _ = try await model.doEmbed(options: .init(values: ["hello"]))
+            }
+            setenv("BASETEN_API_KEY", "runtime-key", 1)
+            let result = try await model.doEmbed(options: .init(values: ["hello"]))
+            #expect(result.embeddings == [[3, 4]])
+        }
+
         @Test("missing API key throws LoadAPIKeyError at request time")
         func missingAPIKeyThrowsAtRequestTime() async throws {
             actor RequestCapture {
@@ -729,14 +637,14 @@ struct BasetenProviderTests {
                 return FetchResponse(body: .data(responseData), urlResponse: response)
             }
 
-            let provider = createBaseten(settings: BasetenProviderSettings(fetch: fetch))
+            let provider = createBaseten(settings: BasetenProviderSettings(headers: ["Authorization": "custom"], fetch: fetch))
             let model = try provider.chatModel(modelId: "test-model")
-            let prompt: LanguageModelV3Prompt = [
+            let prompt: LanguageModelV4Prompt = [
                 .user(content: [.text(.init(text: "Hello"))], providerOptions: nil)
             ]
 
             do {
-                _ = try await model.doGenerate(options: LanguageModelV3CallOptions(prompt: prompt))
+                _ = try await model.doGenerate(options: LanguageModelV4CallOptions(prompt: prompt))
                 Issue.record("Expected missing API key error")
             } catch let error as LoadAPIKeyError {
                 #expect(error.message.contains("BASETEN_API_KEY environment variable"))

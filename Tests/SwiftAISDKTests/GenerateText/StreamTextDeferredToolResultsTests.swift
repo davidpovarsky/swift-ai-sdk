@@ -6,7 +6,7 @@ import AISDKProviderUtils
 
 @Suite("StreamText – deferred tool results")
 struct StreamTextDeferredToolResultsTests {
-    private let usage = LanguageModelV3Usage(
+    private let usage = LanguageModelV4Usage(
         inputTokens: .init(total: 1),
         outputTokens: .init(total: 1)
     )
@@ -34,7 +34,7 @@ struct StreamTextDeferredToolResultsTests {
             ])
         ))
 
-        let factory = createProviderToolFactoryWithOutputSchema(
+        let factory = createProviderExecutedToolFactory(
             id: "test.deferred_tool",
             name: "deferred_tool",
             inputSchema: inputSchema,
@@ -42,7 +42,7 @@ struct StreamTextDeferredToolResultsTests {
             supportsDeferredResults: true
         )
 
-        return factory(ProviderToolFactoryWithOutputSchemaOptions(args: [:]))
+        return factory(ProviderExecutedToolFactoryOptions(args: [:]))
     }
 
     @Test("resolves deferred tool-error when tool-result arrives in a later step")
@@ -52,14 +52,14 @@ struct StreamTextDeferredToolResultsTests {
             "deferred_tool": deferredTool(),
         ]
 
-        let step1Parts: [LanguageModelV3StreamPart] = [
+        let step1Parts: [LanguageModelV4StreamPart] = [
             .streamStart(warnings: []),
             .responseMetadata(
                 id: "msg-1",
                 modelId: "mock-model-id",
                 timestamp: Date(timeIntervalSince1970: 0)
             ),
-            .toolCall(LanguageModelV3ToolCall(
+            .toolCall(LanguageModelV4ToolCall(
                 toolCallId: "call-1",
                 toolName: "deferred_tool",
                 input: #"{ "value": "test" }"#,
@@ -72,14 +72,14 @@ struct StreamTextDeferredToolResultsTests {
             ),
         ]
 
-        let step2Parts: [LanguageModelV3StreamPart] = [
+        let step2Parts: [LanguageModelV4StreamPart] = [
             .streamStart(warnings: []),
             .responseMetadata(
                 id: "msg-2",
                 modelId: "mock-model-id",
                 timestamp: Date(timeIntervalSince1970: 1)
             ),
-            .toolResult(LanguageModelV3ToolResult(
+            .toolResult(LanguageModelV4ToolResult(
                 toolCallId: "call-1",
                 toolName: "deferred_tool",
                 result: .string("ERROR"),
@@ -96,18 +96,18 @@ struct StreamTextDeferredToolResultsTests {
             ),
         ]
 
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doStream: .array([
-                LanguageModelV3StreamResult(stream: makeAsyncStream(from: step1Parts)),
-                LanguageModelV3StreamResult(stream: makeAsyncStream(from: step2Parts)),
+                LanguageModelV4StreamResult(stream: makeAsyncStream(from: step1Parts)),
+                LanguageModelV4StreamResult(stream: makeAsyncStream(from: step2Parts)),
             ])
         )
 
-        let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
-            model: .v3(model),
-            prompt: "test",
+        let result = try streamText(
+            model: model,
             tools: tools,
-            stopWhen: [stepCountIs(3)]
+            prompt: "test",
+            stopWhen: [isStepCount(3)]
         )
 
         let fullStream = try await convertReadableStreamToArray(result.fullStream)
@@ -122,7 +122,9 @@ struct StreamTextDeferredToolResultsTests {
         let steps = try await result.steps
         #expect(steps.count == 2)
 
-        let content = try await result.content
+        // Result content spans every step: the deferred call, then its later error and the text.
+        #expect(try await result.content.count == 3)
+        let content = steps[1].content
         #expect(content.count == 2)
 
         if content.count >= 2 {
@@ -138,7 +140,7 @@ struct StreamTextDeferredToolResultsTests {
                 Issue.record("Expected tool-error content part.")
             }
 
-            if case .text(let text, _) = content[1] {
+            if case .text(let text, _, _) = content[1] {
                 #expect(text == "Final response")
             } else {
                 Issue.record("Expected text content part.")
@@ -153,20 +155,20 @@ struct StreamTextDeferredToolResultsTests {
             "deferred_tool": deferredTool(),
         ]
 
-        let parts: [LanguageModelV3StreamPart] = [
+        let parts: [LanguageModelV4StreamPart] = [
             .streamStart(warnings: []),
             .responseMetadata(
                 id: "msg-1",
                 modelId: "mock-model-id",
                 timestamp: Date(timeIntervalSince1970: 0)
             ),
-            .toolCall(LanguageModelV3ToolCall(
+            .toolCall(LanguageModelV4ToolCall(
                 toolCallId: "call-1",
                 toolName: "deferred_tool",
                 input: #"{ "value": "test" }"#,
                 providerExecuted: true
             )),
-            .toolResult(LanguageModelV3ToolResult(
+            .toolResult(LanguageModelV4ToolResult(
                 toolCallId: "call-1",
                 toolName: "deferred_tool",
                 result: .string("ERROR"),
@@ -183,15 +185,15 @@ struct StreamTextDeferredToolResultsTests {
             ),
         ]
 
-        let model = MockLanguageModelV3(
-            doStream: .singleValue(LanguageModelV3StreamResult(stream: makeAsyncStream(from: parts)))
+        let model = MockLanguageModelV4(
+            doStream: .singleValue(LanguageModelV4StreamResult(stream: makeAsyncStream(from: parts)))
         )
 
-        let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
-            model: .v3(model),
-            prompt: "test",
+        let result = try streamText(
+            model: model,
             tools: tools,
-            stopWhen: [stepCountIs(2)]
+            prompt: "test",
+            stopWhen: [isStepCount(2)]
         )
 
         let fullStream = try await convertReadableStreamToArray(result.fullStream)
@@ -229,7 +231,7 @@ struct StreamTextDeferredToolResultsTests {
                 Issue.record("Expected tool-error content part.")
             }
 
-            if case .text(let text, _) = content[2] {
+            if case .text(let text, _, _) = content[2] {
                 #expect(text == "Final response")
             } else {
                 Issue.record("Expected text content part.")
