@@ -14,7 +14,7 @@ import AISDKProviderUtils
 struct GenerateTextTests {
     // MARK: - Shared Fixtures
 
-    private let testUsage = LanguageModelV3Usage(
+    private let testUsage = LanguageModelV4Usage(
         inputTokens: .init(total: 3),
         outputTokens: .init(total: 10)
     )
@@ -25,15 +25,15 @@ struct GenerateTextTests {
     )
 
     private func makeGenerateResult(
-        content: [LanguageModelV3Content],
-        finishReason: LanguageModelV3FinishReason = .init(unified: .stop),
-        usage: LanguageModelV3Usage? = nil,
-        warnings: [SharedV3Warning] = [],
+        content: [LanguageModelV4Content],
+        finishReason: LanguageModelV4FinishReason = .init(unified: .stop),
+        usage: LanguageModelV4Usage? = nil,
+        warnings: [SharedV4Warning] = [],
         providerMetadata: ProviderMetadata? = nil,
-        request: LanguageModelV3RequestInfo? = nil,
-        response: LanguageModelV3ResponseInfo? = nil
-    ) -> LanguageModelV3GenerateResult {
-        LanguageModelV3GenerateResult(
+        request: LanguageModelV4RequestInfo? = nil,
+        response: LanguageModelV4ResponseInfo? = nil
+    ) -> LanguageModelV4GenerateResult {
+        LanguageModelV4GenerateResult(
             content: content,
             finishReason: finishReason,
             usage: usage ?? testUsage,
@@ -56,7 +56,7 @@ struct GenerateTextTests {
     }
 
     private func makeTool(
-        execute: @escaping @Sendable (JSONValue, ToolCallOptions) async throws -> ToolExecutionResult<JSONValue>
+        execute: @escaping @Sendable (JSONValue, ToolExecutionOptions) async throws -> ToolExecutionResult<JSONValue>
     ) -> Tool {
         tool(
             inputSchema: toolInputSchema(),
@@ -84,9 +84,9 @@ struct GenerateTextTests {
         input: String,
         providerExecuted: Bool? = nil,
         providerMetadata: ProviderMetadata? = nil
-    ) -> LanguageModelV3Content {
+    ) -> LanguageModelV4Content {
         .toolCall(
-            LanguageModelV3ToolCall(
+            LanguageModelV4ToolCall(
                 toolCallId: toolCallId,
                 toolName: toolName,
                 input: input,
@@ -104,9 +104,9 @@ struct GenerateTextTests {
         providerExecuted: Bool? = nil,
         preliminary: Bool? = nil,
         providerMetadata: ProviderMetadata? = nil
-    ) -> LanguageModelV3Content {
+    ) -> LanguageModelV4Content {
         .toolResult(
-            LanguageModelV3ToolResult(
+            LanguageModelV4ToolResult(
                 toolCallId: toolCallId,
                 toolName: toolName,
                 result: result,
@@ -120,22 +120,22 @@ struct GenerateTextTests {
     private func textContent(
         _ text: String,
         providerMetadata: ProviderMetadata? = nil
-    ) -> LanguageModelV3Content {
-        .text(LanguageModelV3Text(text: text, providerMetadata: providerMetadata))
+    ) -> LanguageModelV4Content {
+        .text(LanguageModelV4Text(text: text, providerMetadata: providerMetadata))
     }
 
     private func reasoningContent(
         _ text: String,
         providerMetadata: ProviderMetadata? = nil
-    ) -> LanguageModelV3Content {
-        .reasoning(LanguageModelV3Reasoning(text: text, providerMetadata: providerMetadata))
+    ) -> LanguageModelV4Content {
+        .reasoning(LanguageModelV4Reasoning(text: text, providerMetadata: providerMetadata))
     }
 
     private func fileContent(
         mediaType: String,
-        data: LanguageModelV3FileData
-    ) -> LanguageModelV3Content {
-        .file(LanguageModelV3File(mediaType: mediaType, data: data))
+        data: LanguageModelV4FileData
+    ) -> LanguageModelV4Content {
+        .file(LanguageModelV4File(mediaType: mediaType, data: data))
     }
 
     private func urlSourceContent(
@@ -143,7 +143,7 @@ struct GenerateTextTests {
         url: String,
         title: String? = nil,
         providerMetadata: ProviderMetadata? = nil
-    ) -> LanguageModelV3Content {
+    ) -> LanguageModelV4Content {
         .source(
             .url(
                 id: id,
@@ -154,8 +154,8 @@ struct GenerateTextTests {
         )
     }
 
-    private func makeModelWithSources() -> MockLanguageModelV3 {
-        MockLanguageModelV3(
+    private func makeModelWithSources() -> MockLanguageModelV4 {
+        MockLanguageModelV4(
             doGenerate: .singleValue(
                 makeGenerateResult(
                     content: [
@@ -178,15 +178,15 @@ struct GenerateTextTests {
         )
     }
 
-    private func makeModelWithFiles() -> MockLanguageModelV3 {
-        MockLanguageModelV3(
+    private func makeModelWithFiles() -> MockLanguageModelV4 {
+        MockLanguageModelV4(
             doGenerate: .singleValue(
                 makeGenerateResult(
                     content: [
                         textContent("Hello, world!"),
                         fileContent(
                             mediaType: "image/png",
-                            data: .binary(Data([1, 2, 3]))
+                            data: .data(Data([1, 2, 3]))
                         ),
                         fileContent(
                             mediaType: "image/jpeg",
@@ -198,8 +198,8 @@ struct GenerateTextTests {
         )
     }
 
-    private func makeModelWithReasoning() -> MockLanguageModelV3 {
-        MockLanguageModelV3(
+    private func makeModelWithReasoning() -> MockLanguageModelV4 {
+        MockLanguageModelV4(
             doGenerate: .singleValue(
                 makeGenerateResult(
                     content: [
@@ -226,7 +226,7 @@ struct GenerateTextTests {
 
     @Test("result.content contains generated content and tool results")
     func resultGeneratesContent() async throws {
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .singleValue(
                 makeGenerateResult(
                     content: [
@@ -239,7 +239,7 @@ struct GenerateTextTests {
                         ),
                         fileContent(
                             mediaType: "image/png",
-                            data: .binary(Data([1, 2, 3]))
+                            data: .data(Data([1, 2, 3]))
                         ),
                         reasoningContent("I will open the conversation with witty banter."),
                         makeToolCallContent(
@@ -262,8 +262,8 @@ struct GenerateTextTests {
             }
         ]
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             tools: tools,
             prompt: "prompt"
         )
@@ -278,7 +278,7 @@ struct GenerateTextTests {
 
         #expect(result.content.count == 7)
 
-        if case .text(let text, _) = result.content[0] {
+        if case .text(let text, _, _) = result.content[0] {
             #expect(text == "Hello, world!")
         } else {
             Issue.record("Expected first content part to be text")
@@ -319,7 +319,7 @@ struct GenerateTextTests {
             Issue.record("Expected fifth content part to be tool call")
         }
 
-        if case .text(let moreText, _) = result.content[5] {
+        if case .text(let moreText, _, _) = result.content[5] {
             #expect(moreText == "More text")
         } else {
             Issue.record("Expected sixth content part to be text")
@@ -338,7 +338,7 @@ struct GenerateTextTests {
 
     @Test("result.text returns generated text")
     func resultTextReturnsGeneratedText() async throws {
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .singleValue(
                 makeGenerateResult(
                     content: [
@@ -350,8 +350,8 @@ struct GenerateTextTests {
 
         let referenceModel = makeModelWithSources()
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             prompt: "prompt"
         )
 
@@ -366,8 +366,8 @@ struct GenerateTextTests {
     func resultReasoningTextContainsReasoning() async throws {
         let model = makeModelWithReasoning()
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             prompt: "prompt"
         )
 
@@ -380,8 +380,8 @@ struct GenerateTextTests {
     func resultSourcesContainsSources() async throws {
         let model = makeModelWithSources()
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             prompt: "prompt"
         )
 
@@ -413,8 +413,8 @@ struct GenerateTextTests {
     func resultFilesContainsFiles() async throws {
         let model = makeModelWithFiles()
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             prompt: "prompt"
         )
 
@@ -433,8 +433,8 @@ struct GenerateTextTests {
     @Test("result.steps includes reasoning output from model response")
     func resultStepsIncludeReasoning() async throws {
         let model = makeModelWithReasoning()
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             prompt: "prompt",
             internalOptions: GenerateTextInternalOptions(
                 generateId: mockId(),
@@ -480,7 +480,7 @@ struct GenerateTextTests {
             Issue.record("Expected second step content to be reasoning")
         }
 
-        if case .text(let text, _) = step.content[2] {
+        if case .text(let text, _, _) = step.content[2] {
             #expect(text == "Hello, world!")
         } else {
             Issue.record("Expected third step content to be text")
@@ -490,8 +490,8 @@ struct GenerateTextTests {
     @Test("result.steps includes sources from model response")
     func resultStepsIncludeSources() async throws {
         let model = makeModelWithSources()
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             prompt: "prompt",
             internalOptions: GenerateTextInternalOptions(
                 generateId: mockId(),
@@ -530,8 +530,8 @@ struct GenerateTextTests {
     @Test("result.steps includes files from model response")
     func resultStepsIncludeFiles() async throws {
         let model = makeModelWithFiles()
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             prompt: "prompt",
             internalOptions: GenerateTextInternalOptions(
                 generateId: mockId(),
@@ -562,7 +562,7 @@ struct GenerateTextTests {
         let expectedSchemaValue = toolSchemaJSON(requiredKey: "value")
         let expectedSchemaOther = toolSchemaJSON(requiredKey: "somethingElse")
 
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .function { options in
                 if let tools = options.tools {
                     #expect(tools.count == 2)
@@ -590,18 +590,18 @@ struct GenerateTextTests {
 
                 #expect(options.toolChoice == .required)
 
-                let expectedPrompt: LanguageModelV3Prompt = [
+                let expectedPrompt: LanguageModelV4Prompt = [
                     .user(
-                        content: [.text(LanguageModelV3TextPart(text: "test-input", providerOptions: nil))],
+                        content: [.text(LanguageModelV4TextPart(text: "test-input", providerOptions: nil))],
                         providerOptions: nil
                     )
                 ]
                 #expect(options.prompt == expectedPrompt)
 
-                return LanguageModelV3GenerateResult(
+                return LanguageModelV4GenerateResult(
                     content: [
-                        LanguageModelV3Content.toolCall(
-                            LanguageModelV3ToolCall(
+                        LanguageModelV4Content.toolCall(
+                            LanguageModelV4ToolCall(
                                 toolCallId: "call-1",
                                 toolName: "tool1",
                                 input: #"{ "value": "value" }"#
@@ -619,8 +619,8 @@ struct GenerateTextTests {
             "tool2": tool(inputSchema: toolInputSchema(requiredKey: "somethingElse"))
         ]
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             tools: tools,
             toolChoice: .required,
             prompt: "test-input"
@@ -643,7 +643,7 @@ struct GenerateTextTests {
     func resultToolResultsContainsToolResults() async throws {
         let expectedSchemaValue = toolSchemaJSON(requiredKey: "value")
 
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .function { options in
                 if let tools = options.tools {
                     #expect(tools.count == 1)
@@ -660,18 +660,18 @@ struct GenerateTextTests {
 
                 #expect(options.toolChoice == .auto)
 
-                let expectedPrompt: LanguageModelV3Prompt = [
+                let expectedPrompt: LanguageModelV4Prompt = [
                     .user(
-                        content: [.text(LanguageModelV3TextPart(text: "test-input", providerOptions: nil))],
+                        content: [.text(LanguageModelV4TextPart(text: "test-input", providerOptions: nil))],
                         providerOptions: nil
                     )
                 ]
                 #expect(options.prompt == expectedPrompt)
 
-                return LanguageModelV3GenerateResult(
+                return LanguageModelV4GenerateResult(
                     content: [
-                        LanguageModelV3Content.toolCall(
-                            LanguageModelV3ToolCall(
+                        LanguageModelV4Content.toolCall(
+                            LanguageModelV4ToolCall(
                                 toolCallId: "call-1",
                                 toolName: "tool1",
                                 input: #"{ "value": "value" }"#
@@ -695,8 +695,8 @@ struct GenerateTextTests {
             )
         ]
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             tools: tools,
             prompt: "test-input"
         )
@@ -717,9 +717,9 @@ struct GenerateTextTests {
 
     @Test("result.providerMetadata contains provider metadata")
     func resultProviderMetadataContainsMetadata() async throws {
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .singleValue(
-                LanguageModelV3GenerateResult(
+                LanguageModelV4GenerateResult(
                     content: [],
                     finishReason: .stop,
                     usage: testUsage,
@@ -733,8 +733,8 @@ struct GenerateTextTests {
             )
         )
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             prompt: "test-input"
         )
 
@@ -749,10 +749,10 @@ struct GenerateTextTests {
     func optionsHeadersForwardedToModel() async throws {
         var capturedHeaders: [String: String]?
 
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .function { options in
                 capturedHeaders = options.headers
-                return LanguageModelV3GenerateResult(
+                return LanguageModelV4GenerateResult(
                     content: [textContent("Hello, world!")],
                     finishReason: .stop,
                     usage: testUsage
@@ -760,8 +760,8 @@ struct GenerateTextTests {
             }
         )
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             prompt: "test-input",
             settings: CallSettings(headers: ["custom-request-header": "request-header-value"])
         )
@@ -774,12 +774,12 @@ struct GenerateTextTests {
 
     @Test("options.providerOptions forwarded to model")
     func optionsProviderOptionsForwardedToModel() async throws {
-        var capturedProviderOptions: SharedV3ProviderOptions?
+        var capturedProviderOptions: SharedV4ProviderOptions?
 
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .function { options in
                 capturedProviderOptions = options.providerOptions
-                return LanguageModelV3GenerateResult(
+                return LanguageModelV4GenerateResult(
                     content: [textContent("provider metadata test")],
                     finishReason: .stop,
                     usage: testUsage
@@ -787,14 +787,14 @@ struct GenerateTextTests {
             }
         )
 
-        let providerOptions: SharedV3ProviderOptions = [
+        let providerOptions: SharedV4ProviderOptions = [
             "aProvider": [
                 "someKey": .string("someValue")
             ]
         ]
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             prompt: "test-input",
             providerOptions: providerOptions
         )
@@ -808,14 +808,14 @@ struct GenerateTextTests {
     @Test("options.abortSignal forwarded to tool execution")
     func optionsAbortSignalForwardedToToolExecution() async throws {
         let abortFlag = AbortFlag()
-        let capturedOptions = ValueRecorder<ToolCallOptions>()
+        let capturedOptions = ValueRecorder<ToolExecutionOptions>()
 
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .function { _ in
-                LanguageModelV3GenerateResult(
+                LanguageModelV4GenerateResult(
                     content: [
-                        LanguageModelV3Content.toolCall(
-                            LanguageModelV3ToolCall(
+                        LanguageModelV4Content.toolCall(
+                            LanguageModelV4ToolCall(
                                 toolCallId: "call-1",
                                 toolName: "tool1",
                                 input: #"{ "value": "value" }"#
@@ -832,31 +832,25 @@ struct GenerateTextTests {
             "tool1": tool(
                 inputSchema: toolInputSchema(),
                 execute: { _, options in
-                    // Pre-aborted calls are rejected before entering this closure.
-                    // Change the signal only after execution has actually started.
                     #expect(options.abortSignal?() == false)
-                    abortFlag.abort()
-                    #expect(options.abortSignal?() == true)
                     await capturedOptions.append(options)
                     return .value(JSONValue.string("tool result"))
                 }
             )
         ]
 
-        let task = Task {
-            try await generateText(
-                model: .v3(model),
-                tools: tools,
-                prompt: "test-input",
-                settings: CallSettings(abortSignal: { abortFlag.isAborted() })
-            ) as DefaultGenerateTextResult<JSONValue>
-        }
-
-        _ = try await task.value
+        _ = try await generateText(
+            model: model,
+            tools: tools,
+            prompt: "test-input",
+            settings: CallSettings(abortSignal: { abortFlag.isAborted() })
+        )
 
         let recorded = await capturedOptions.entries()
         #expect(recorded.count == 1)
         if let first = recorded.first {
+            #expect(first.abortSignal?() == false)
+            abortFlag.abort()
             #expect(first.abortSignal?() == true)
             #expect(first.toolCallId == "call-1")
         }
@@ -866,16 +860,16 @@ struct GenerateTextTests {
 
     @Test("options.activeTools filters tools")
     func optionsActiveToolsFiltersTools() async throws {
-        var capturedTools: [LanguageModelV3Tool]?
-        var capturedToolChoice: LanguageModelV3ToolChoice?
-        var capturedPrompt: LanguageModelV3Prompt?
+        var capturedTools: [LanguageModelV4Tool]?
+        var capturedToolChoice: LanguageModelV4ToolChoice?
+        var capturedPrompt: LanguageModelV4Prompt?
 
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .function { options in
                 capturedTools = options.tools
                 capturedToolChoice = options.toolChoice
                 capturedPrompt = options.prompt
-                return LanguageModelV3GenerateResult(
+                return LanguageModelV4GenerateResult(
                     content: [textContent("Hello, world!")],
                     finishReason: .stop,
                     usage: testUsage
@@ -895,11 +889,11 @@ struct GenerateTextTests {
         ]
 
         _ = try await generateText(
-            model: .v3(model),
+            model: model,
             tools: tools,
             prompt: "test-input",
             activeTools: ["tool1"]
-        ) as DefaultGenerateTextResult<JSONValue>
+        )
 
         #expect(capturedTools?.count == 1)
         if let capturedTools {
@@ -935,20 +929,19 @@ struct GenerateTextTests {
         let tracer = MockTracer()
 
         _ = try await generateText(
-            model: .v3(
-                MockLanguageModelV3(
+            model: 
+                MockLanguageModelV4(
                     doGenerate: .singleValue(
-                        LanguageModelV3GenerateResult(
+                        LanguageModelV4GenerateResult(
                             content: [textContent("Hello, world!")],
                             finishReason: .stop,
                             usage: testUsage
                         )
                     )
-                )
-            ),
+                ),
             prompt: "prompt",
-            experimentalTelemetry: TelemetrySettings(tracer: tracer)
-        ) as DefaultGenerateTextResult<JSONValue>
+            telemetry: TelemetryOptions(isEnabled: false, integrations: [OpenTelemetry(tracer: tracer, providerMetadata: true, runtimeContext: true, headers: true)])
+        )
 
         #expect(tracer.spanRecords.isEmpty)
     }
@@ -964,33 +957,33 @@ struct GenerateTextTests {
         ]
 
         _ = try await generateText(
-            model: .v3(
-                MockLanguageModelV3(
+            model: 
+                MockLanguageModelV4(
                     doGenerate: .singleValue(
-                        LanguageModelV3GenerateResult(
+                        LanguageModelV4GenerateResult(
                             content: [textContent("Hello, world!")],
                             finishReason: .stop,
                             usage: testUsage,
                             providerMetadata: providerMetadata,
-                            response: LanguageModelV3ResponseInfo(
+                            response: LanguageModelV4ResponseInfo(
                                 id: "test-id-from-model",
                                 timestamp: Date(timeIntervalSince1970: 10),
                                 modelId: "test-response-model-id"
                             )
                         )
                     )
-                )
-            ),
+                ),
             prompt: "prompt",
-            experimentalTelemetry: TelemetrySettings(
-                isEnabled: true,
+            telemetry: TelemetryOptions(
                 functionId: "test-function-id",
-                metadata: [
-                    "test1": .string("value1"),
-                    "test2": .bool(false)
-                ],
-                tracer: tracer
+                includeRuntimeContext: ["test1": true, "test2": true],
+                integrations: [OpenTelemetry(tracer: tracer, providerMetadata: true, runtimeContext: true, headers: true)]
             ),
+            runtimeContext: [
+                "test1": .string("value1"),
+                "test2": .bool(false),
+                "secret": .string("excluded")
+            ],
             internalOptions: GenerateTextInternalOptions(
                 generateId: { "test-id" },
                 currentDate: { Date(timeIntervalSince1970: 0) }
@@ -1007,35 +1000,36 @@ struct GenerateTextTests {
                     "header2": "value2"
                 ]
             )
-        ) as DefaultGenerateTextResult<JSONValue>
+        )
 
         let spans = tracer.spanRecords
-        #expect(spans.count == 2)
-
-        if spans.count >= 1 {
-            let outer = spans[0]
-            #expect(outer.name == "ai.generateText")
-            #expect(outer.attributes["ai.telemetry.functionId"] == .string("test-function-id"))
-            #expect(outer.attributes["ai.telemetry.metadata.test1"] == .string("value1"))
-            #expect(outer.attributes["ai.telemetry.metadata.test2"] == .bool(false))
-            #expect(outer.attributes["ai.response.text"] == .string("Hello, world!"))
-            #expect(outer.attributes["ai.response.providerMetadata"] == .string("{\"testProvider\":{\"testKey\":\"testValue\"}}"))
-            #expect(outer.attributes["ai.request.headers.header1"] == .string("value1"))
-            #expect(outer.attributes["ai.request.headers.header2"] == .string("value2"))
-            #expect(outer.attributes["ai.settings.topP"] == .double(0.2))
-            #expect(outer.attributes["ai.settings.topK"] == .int(1))
-            #expect(outer.attributes["ai.settings.presencePenalty"] == .double(0.4))
-            #expect(outer.attributes["ai.settings.frequencyPenalty"] == .double(0.3))
-            #expect(outer.attributes["ai.settings.stopSequences"] == .stringArray(["stop"]))
-        }
-
-        if spans.count >= 2 {
-            let inner = spans[1]
-            #expect(inner.name == "ai.generateText.doGenerate")
-            #expect(inner.attributes["ai.prompt.messages"] != nil)
-            #expect(inner.attributes["ai.response.id"] == .string("test-id-from-model"))
-            #expect(inner.attributes["ai.response.timestamp"] == .string("1970-01-01T00:00:10Z"))
-        }
+        #expect(spans.map(\.name) == ["invoke_agent mock-model-id", "step 1", "chat mock-model-id"])
+        let outer = try #require(spans.first)
+        let step = try #require(spans.first { $0.name == "step 1" })
+        let inner = try #require(spans.last)
+        #expect(step.parentId == outer.spanId)
+        #expect(inner.parentId == step.spanId)
+        #expect(outer.kind == .internal && step.kind == .internal && inner.kind == .client)
+        let ended = spans.allSatisfy { $0.ended }
+        #expect(ended)
+        #expect(outer.attributes["gen_ai.operation.name"] == .string("invoke_agent"))
+        #expect(outer.attributes["gen_ai.agent.name"] == .string("test-function-id"))
+        #expect(outer.attributes["ai.settings.context.test1"] == .string("value1"))
+        #expect(outer.attributes["ai.settings.context.test2"] == .bool(false))
+        #expect(outer.attributes["ai.settings.context.secret"] == nil)
+        #expect(outer.attributes["gen_ai.output.messages"] == .string(#"[{"finish_reason":"stop","parts":[{"content":"Hello, world!","type":"text"}],"role":"assistant"}]"#))
+        #expect(outer.attributes["ai.response.providerMetadata"] == .string("{\"testProvider\":{\"testKey\":\"testValue\"}}"))
+        #expect(outer.attributes["ai.request.headers.header1"] == .string("value1"))
+        #expect(outer.attributes["ai.request.headers.header2"] == .string("value2"))
+        #expect(outer.attributes["gen_ai.request.top_p"] == .double(0.2))
+        #expect(outer.attributes["gen_ai.request.top_k"] == .int(1))
+        #expect(outer.attributes["gen_ai.request.presence_penalty"] == .double(0.4))
+        #expect(outer.attributes["gen_ai.request.frequency_penalty"] == .double(0.3))
+        #expect(outer.attributes["gen_ai.request.stop_sequences"] == .stringArray(["stop"]))
+        #expect(inner.attributes["gen_ai.operation.name"] == .string("chat"))
+        #expect(inner.attributes["gen_ai.input.messages"] == .string(#"[{"parts":[{"content":"prompt","type":"text"}],"role":"user"}]"#))
+        #expect(inner.attributes["gen_ai.response.id"] == .string("test-id-from-model"))
+        #expect(inner.attributes["gen_ai.response.model"] == .string("test-response-model-id"))
     }
 
     @Test("telemetry respects record inputs and outputs flags")
@@ -1050,13 +1044,13 @@ struct GenerateTextTests {
         ]
 
         _ = try await generateText(
-            model: .v3(
-                MockLanguageModelV3(
+            model: 
+                MockLanguageModelV4(
                     doGenerate: .singleValue(
-                        LanguageModelV3GenerateResult(
+                        LanguageModelV4GenerateResult(
                             content: [
-                                LanguageModelV3Content.toolCall(
-                                    LanguageModelV3ToolCall(
+                                LanguageModelV4Content.toolCall(
+                                    LanguageModelV4ToolCall(
                                         toolCallId: "call-1",
                                         toolName: "tool1",
                                         input: #"{ "value": "value" }"#
@@ -1067,43 +1061,38 @@ struct GenerateTextTests {
                             usage: testUsage
                         )
                     )
-                )
-            ),
+                ),
             tools: tools,
             prompt: "test-input",
-            experimentalTelemetry: TelemetrySettings(
-                isEnabled: true,
+            telemetry: TelemetryOptions(
                 recordInputs: false,
                 recordOutputs: false,
-                tracer: tracer
+                integrations: [OpenTelemetry(tracer: tracer, providerMetadata: true, runtimeContext: true, headers: true)]
             ),
             internalOptions: GenerateTextInternalOptions(
                 generateId: { "test-id" },
                 currentDate: { Date(timeIntervalSince1970: 0) }
             )
-        ) as DefaultGenerateTextResult<JSONValue>
+        )
 
         let spans = tracer.spanRecords
-        #expect(spans.count == 3)
-
-        if spans.count >= 1 {
-            let outer = spans[0]
-            #expect(outer.attributes["ai.prompt"] == nil)
-            #expect(outer.attributes["ai.response.text"] == nil)
-            #expect(outer.attributes["ai.response.toolCalls"] == nil)
+        #expect(spans.count == 4)
+        for span in spans {
+            #expect(span.attributes["gen_ai.input.messages"] == nil)
+            #expect(span.attributes["gen_ai.output.messages"] == nil)
+            #expect(span.attributes["gen_ai.tool.definitions"] == nil)
+            #expect(span.attributes["gen_ai.tool.call.arguments"] == nil)
+            #expect(span.attributes["gen_ai.tool.call.result"] == nil)
         }
-
-        if spans.count >= 2 {
-            let inner = spans[1]
-            #expect(inner.attributes["ai.prompt.messages"] == nil)
-        }
+        let tool = try #require(spans.last)
+        #expect(tool.attributes["gen_ai.tool.call.id"] == .string("call-1"))
     }
 
     // MARK: - result.response.messages
 
     @Test("result.response.messages contains assistant response when no tool calls")
     func resultResponseMessagesWithoutToolCalls() async throws {
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .singleValue(
                 makeGenerateResult(
                     content: [
@@ -1113,8 +1102,8 @@ struct GenerateTextTests {
             )
         )
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             prompt: "test-input"
         )
 
@@ -1141,13 +1130,13 @@ struct GenerateTextTests {
 
     @Test("result.response.messages contains assistant and tool messages when tool results exist")
     func resultResponseMessagesWithToolResults() async throws {
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .function { _ in
-                LanguageModelV3GenerateResult(
+                LanguageModelV4GenerateResult(
                     content: [
                         textContent("Hello, world!"),
-                        LanguageModelV3Content.toolCall(
-                            LanguageModelV3ToolCall(
+                        LanguageModelV4Content.toolCall(
+                            LanguageModelV4ToolCall(
                                 toolCallId: "call-1",
                                 toolName: "tool1",
                                 input: #"{ "value": "value" }"#
@@ -1182,8 +1171,8 @@ struct GenerateTextTests {
             )
         ]
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             tools: tools,
             prompt: "test-input"
         )
@@ -1239,8 +1228,8 @@ struct GenerateTextTests {
     func resultResponseMessagesContainReasoning() async throws {
         let model = makeModelWithReasoning()
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             prompt: "test-input"
         )
 
@@ -1281,24 +1270,25 @@ struct GenerateTextTests {
 
     // MARK: - result.request
 
-    @Test("result.request contains request body metadata")
+    @Test("result.request contains request body metadata when requested")
     func resultRequestContainsBody() async throws {
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .function { _ in
-                LanguageModelV3GenerateResult(
+                LanguageModelV4GenerateResult(
                     content: [
                         textContent("Hello, world!")
                     ],
                     finishReason: .stop,
                     usage: testUsage,
-                    request: LanguageModelV3RequestInfo(body: "test body")
+                    request: LanguageModelV4RequestInfo(body: "test body")
                 )
             }
         )
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
-            prompt: "prompt"
+        let result = try await generateText(
+            model: model,
+            prompt: "prompt",
+            include: GenerateTextInclude(requestBody: true)
         )
 
         #expect(result.request.body == JSONValue.string("test body"))
@@ -1306,23 +1296,23 @@ struct GenerateTextTests {
 
     @Test("result.request excludes request body when experimentalInclude.requestBody is false")
     func resultRequestExcludesBodyWhenIncludeRequestBodyFalse() async throws {
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .function { _ in
-                LanguageModelV3GenerateResult(
+                LanguageModelV4GenerateResult(
                     content: [
                         textContent("Hello, world!")
                     ],
                     finishReason: .stop,
                     usage: testUsage,
-                    request: LanguageModelV3RequestInfo(body: "test body")
+                    request: LanguageModelV4RequestInfo(body: "test body")
                 )
             }
         )
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             prompt: "prompt",
-            experimentalInclude: GenerateTextInclude(requestBody: false)
+            include: GenerateTextInclude(requestBody: false)
         )
 
         guard let step = result.steps.first else {
@@ -1336,17 +1326,17 @@ struct GenerateTextTests {
 
     // MARK: - result.response
 
-    @Test("result.response contains response metadata and body")
+    @Test("result.response contains response metadata and body when requested")
     func resultResponseContainsMetadata() async throws {
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .function { _ in
-                LanguageModelV3GenerateResult(
+                LanguageModelV4GenerateResult(
                     content: [
                         textContent("Hello, world!")
                     ],
                     finishReason: .stop,
                     usage: testUsage,
-                    response: LanguageModelV3ResponseInfo(
+                    response: LanguageModelV4ResponseInfo(
                         id: "test-id-from-model",
                         timestamp: Date(timeIntervalSince1970: 10),
                         modelId: "test-response-model-id",
@@ -1357,9 +1347,10 @@ struct GenerateTextTests {
             }
         )
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
-            prompt: "prompt"
+        let result = try await generateText(
+            model: model,
+            prompt: "prompt",
+            include: GenerateTextInclude(responseBody: true)
         )
 
         guard let step = result.steps.first else {
@@ -1385,15 +1376,15 @@ struct GenerateTextTests {
 
     @Test("result.response excludes response body when experimentalInclude.responseBody is false")
     func resultResponseExcludesBodyWhenIncludeResponseBodyFalse() async throws {
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .function { _ in
-                LanguageModelV3GenerateResult(
+                LanguageModelV4GenerateResult(
                     content: [
                         textContent("Hello, world!")
                     ],
                     finishReason: .stop,
                     usage: testUsage,
-                    response: LanguageModelV3ResponseInfo(
+                    response: LanguageModelV4ResponseInfo(
                         id: "test-id-from-model",
                         timestamp: Date(timeIntervalSince1970: 10),
                         modelId: "test-response-model-id",
@@ -1404,10 +1395,10 @@ struct GenerateTextTests {
             }
         )
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             prompt: "prompt",
-            experimentalInclude: GenerateTextInclude(responseBody: false)
+            include: GenerateTextInclude(responseBody: false)
         )
 
         guard let step = result.steps.first else {
@@ -1426,15 +1417,15 @@ struct GenerateTextTests {
 
     @Test("options.onFinish receives correct finish event payload")
     func optionsOnFinishReceivesCorrectPayload() async throws {
-        let finishRecorder = ValueRecorder<GenerateTextFinishEvent>()
+        let finishRecorder = ValueRecorder<GenerateTextEndEvent>()
 
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .function { _ in
-                LanguageModelV3GenerateResult(
+                LanguageModelV4GenerateResult(
                     content: [
                         textContent("Hello, World!"),
-                        LanguageModelV3Content.toolCall(
-                            LanguageModelV3ToolCall(
+                        LanguageModelV4Content.toolCall(
+                            LanguageModelV4ToolCall(
                                 toolCallId: "call-1",
                                 toolName: "tool1",
                                 input: #"{ "value": "value" }"#
@@ -1443,7 +1434,7 @@ struct GenerateTextTests {
                     ],
                     finishReason: .stop,
                     usage: testUsage,
-                    response: LanguageModelV3ResponseInfo(
+                    response: LanguageModelV4ResponseInfo(
                         id: "id-0",
                         timestamp: Date(timeIntervalSince1970: 0),
                         modelId: "mock-model-id",
@@ -1464,13 +1455,13 @@ struct GenerateTextTests {
         ]
 
         _ = try await generateText(
-            model: .v3(model),
+            model: model,
             tools: tools,
             prompt: "irrelevant",
-            onFinish: { event in
+            onEnd: { event in
                 await finishRecorder.append(event)
             }
-        ) as DefaultGenerateTextResult<JSONValue>
+        )
 
         let captured = await finishRecorder.entries()
         guard let event = captured.first else {
@@ -1538,366 +1529,79 @@ struct GenerateTextTests {
 
     // MARK: - options.stopWhen (two steps: initial, tool-result)
 
-    @Test("stopWhen two-step result.text equals last step")
-    func stopWhenTwoStepResultText() async throws {
-        let scenario = try await runTwoStepStopWhenScenario()
-        #expect(scenario.result.text == "Hello, world!")
+    @Test("two steps: the result aggregates all steps and reads text, finish reason and response from the final step")
+    func stopWhenTwoStepResult() async throws {
+        let result = try await runTwoStepStopWhenScenario().result
+
+        #expect(result.text == "Hello, world!")
+        #expect(result.finishReason == .stop)
+        #expect(result.response.id == "test-id-2-from-model")
+        #expect(result.toolCalls.map(\.toolCallId) == ["call-1"])
+        #expect(result.toolResults.map(\.toolCallId) == ["call-1"])
+        #expect(result.usage == result.totalUsage)
+        #expect(result.totalUsage.inputTokens == 13)
+        #expect(result.totalUsage.outputTokens == 15)
+        #expect(result.totalUsage.totalTokens == 28)
+        #expect(result.steps.map(\.finishReason) == [.toolCalls, .stop])
+        #expect(result.steps.map(\.response.id) == ["test-id-1-from-model", "test-id-2-from-model"])
+        #expect(result.responseMessages.map(responseRole) == ["assistant", "tool", "assistant"])
+        #expect(result.response.messages.map(responseRole) == ["assistant"])
     }
 
-    @Test("stopWhen two-step result.toolCalls empty for last step")
-    func stopWhenTwoStepToolCallsEmpty() async throws {
+    @Test("two steps: onEnd aggregates the steps and onStepEnd sees each step's own response messages")
+    func stopWhenTwoStepCallbacks() async throws {
         let scenario = try await runTwoStepStopWhenScenario()
-        #expect(scenario.result.toolCalls.isEmpty)
-    }
-
-    @Test("stopWhen two-step result.toolResults empty for last step")
-    func stopWhenTwoStepToolResultsEmpty() async throws {
-        let scenario = try await runTwoStepStopWhenScenario()
-        #expect(scenario.result.toolResults.isEmpty)
-    }
-
-    @Test("stopWhen two-step response messages include all steps")
-    func stopWhenTwoStepResponseMessages() async throws {
-        let scenario = try await runTwoStepStopWhenScenario()
-        let messages = scenario.result.response.messages
-        #expect(messages.count == 3)
-
-        if case .assistant(let firstAssistant) = messages[0] {
-            if case .parts(let parts) = firstAssistant.content {
-                #expect(parts.count == 1)
-                if case .toolCall(let toolCallPart) = parts[0] {
-                    #expect(toolCallPart.toolCallId == "call-1")
-                } else {
-                    Issue.record("Expected tool call part in first assistant message")
-                }
-            } else {
-                Issue.record("Expected assistant parts in first message")
-            }
-        } else {
-            Issue.record("Expected first message to be assistant")
-        }
-
-        if case .tool(let toolMessage) = messages[1] {
-            #expect(toolMessage.content.count == 1)
-        } else {
-            Issue.record("Expected second message to be tool message")
-        }
-
-        if case .assistant(let secondAssistant) = messages[2] {
-            switch secondAssistant.content {
-            case .text(let text):
-                #expect(text == "Hello, world!")
-            case .parts(let parts):
-                if case .text(let textPart) = parts.first {
-                    #expect(textPart.text == "Hello, world!")
-                } else {
-                    Issue.record("Expected text part in final assistant message")
-                }
-            }
-        } else {
-            Issue.record("Expected third message to be assistant")
-        }
-    }
-
-    @Test("stopWhen two-step totalUsage sums step usage")
-    func stopWhenTwoStepTotalUsage() async throws {
-        let scenario = try await runTwoStepStopWhenScenario()
-        let usage = scenario.result.totalUsage
-        #expect(usage.inputTokens == 13)
-        #expect(usage.outputTokens == 15)
-        #expect(usage.totalTokens == 28)
-    }
-
-    @Test("stopWhen two-step usage reflects final step usage")
-    func stopWhenTwoStepFinalUsage() async throws {
-        let scenario = try await runTwoStepStopWhenScenario()
-        let usage = scenario.result.usage
-        #expect(usage.inputTokens == 3)
-        #expect(usage.outputTokens == 10)
-        #expect(usage.totalTokens == 13)
-    }
-
-    @Test("stopWhen two-step steps include both intermediate and final results")
-    func stopWhenTwoStepIncludesAllSteps() async throws {
-        let scenario = try await runTwoStepStopWhenScenario()
-        let steps = scenario.result.steps
-        #expect(steps.count == 2)
-
-        if let first = steps.first {
-            #expect(first.finishReason == .toolCalls)
-            #expect(first.toolCalls.count == 1)
-            #expect(first.toolResults.count == 1)
-            #expect(first.response.id == "test-id-1-from-model")
-        }
-
-        if let last = steps.last {
-            #expect(last.finishReason == .stop)
-            #expect(last.text == "Hello, world!")
-            #expect(last.toolCalls.isEmpty)
-            #expect(last.toolResults.isEmpty)
-            #expect(last.response.id == "test-id-2-from-model")
-        }
-    }
-
-    @Test("stopWhen two-step onFinish event includes aggregated information")
-    func stopWhenTwoStepOnFinishEvent() async throws {
-        let scenario = try await runTwoStepStopWhenScenario()
-        guard let event = scenario.finishEvent else {
-            Issue.record("Expected onFinish event")
-            return
-        }
+        let event = try #require(scenario.finishEvent)
 
         #expect(event.finishReason == .stop)
         #expect(event.text == "Hello, world!")
-        #expect(event.totalUsage.inputTokens == 13)
-        #expect(event.totalUsage.outputTokens == 15)
         #expect(event.totalUsage.totalTokens == 28)
-        #expect(event.toolCalls.isEmpty)
-        #expect(event.toolResults.isEmpty)
+        #expect(event.toolCalls.map(\.toolCallId) == ["call-1"])
         #expect(event.steps.count == 2)
-        #expect(event.response.id == "test-id-2-from-model")
-        #expect(event.response.messages.count == 3)
+        #expect(event.responseMessages.count == 3)
+
+        #expect(scenario.stepSnapshots.map(\.responseMessageRoles) == [["assistant", "tool"], ["assistant"]])
     }
 
-    @Test("stopWhen two-step onStepFinish called for each step")
-    func stopWhenTwoStepOnStepFinish() async throws {
-        let scenario = try await runTwoStepStopWhenScenario()
-        #expect(scenario.stepSnapshots.count == 2)
-
-        if scenario.stepSnapshots.count == 2 {
-            let first = scenario.stepSnapshots[0]
-            #expect(first.finishReason == .toolCalls)
-            #expect(first.toolCallCount == 1)
-            #expect(first.toolResultCount == 1)
-            #expect(first.responseMessageRoles == ["assistant", "tool"])
-
-            let second = scenario.stepSnapshots[1]
-            #expect(second.finishReason == .stop)
-            #expect(second.toolCallCount == 0)
-            #expect(second.toolResultCount == 0)
-            #expect(second.responseMessageRoles == ["assistant", "tool", "assistant"])
+    private func responseRole(_ message: ResponseMessage) -> String {
+        switch message {
+        case .assistant: return "assistant"
+        case .tool: return "tool"
         }
     }
 
     // MARK: - options.stopWhen with prepareStep
 
-    @Test("prepareStep records all calls")
-    func prepareStepRecordsAllCalls() async throws {
+    @Test("prepareStep overrides apply to their step and its messages carry into the next step")
+    func prepareStepOverrides() async throws {
         let scenario = try await runPrepareStepScenario()
+
         let calls = scenario.prepareSnapshots
-        #expect(calls.count == 2)
+        #expect(calls.map(\.stepNumber) == [0, 1])
+        #expect(calls.first?.messageSummaries == ["user:text:test-input"])
+        #expect(Set(calls.last?.messageSummaries ?? []) == [
+            "user:text:new input from prepareStep",
+            "assistant:tool-call:tool1",
+            "tool:tool-result:tool1",
+        ])
 
-        if calls.count == 2 {
-            let first = calls[0]
-            #expect(first.stepNumber == 0)
-            #expect(first.stepCount == 0)
-            #expect(first.finishReasons.isEmpty)
-            #expect(first.messageSummaries == ["user:text:test-input"])
-
-            let second = calls[1]
-            #expect(second.stepNumber == 1)
-            #expect(second.stepCount == 1)
-            #expect(second.finishReasons == [.toolCalls])
-            let expectedSummaries: Set<String> = [
-                "user:text:test-input",
-                "assistant:tool-call:tool1",
-                "tool:tool-result:tool1"
-            ]
-            #expect(Set(second.messageSummaries) == expectedSummaries)
+        let modelCalls = scenario.doGenerateCalls
+        #expect(modelCalls.count == 2)
+        #expect(modelCalls.first?.toolChoice == .tool(toolName: "tool1"))
+        #expect(modelCalls.first?.tools?.count == 1)
+        guard modelCalls.count == 2, case .system(let firstSystem, _) = modelCalls[0].prompt.first,
+              case .system(let secondSystem, _) = modelCalls[1].prompt.first else {
+            Issue.record("Expected system messages from prepareStep")
+            return
         }
-    }
+        #expect(firstSystem == "system-message-0")
+        #expect(secondSystem == "system-message-1")
+        #expect(modelCalls[1].tools?.isEmpty ?? true)
+        #expect(modelCalls[1].prompt.count == 4)
 
-    @Test("prepareStep doGenerate receives expected call options")
-    func prepareStepDoGenerateCalls() async throws {
-        let scenario = try await runPrepareStepScenario()
-        let calls = scenario.doGenerateCalls
-        #expect(calls.count == 2)
-
-        if calls.count == 2 {
-            let first = calls[0]
-            #expect(first.toolChoice == .tool(toolName: "tool1"))
-            #expect(first.tools?.count == 1)
-            if let tool = first.tools?.first, case .function(let functionTool) = tool {
-                #expect(functionTool.name == "tool1")
-                #expect(functionTool.inputSchema == toolSchemaJSON(requiredKey: "value"))
-            }
-            #expect(first.prompt.count == 2)
-            if first.prompt.count == 2 {
-                if case .system(let content, _) = first.prompt[0] {
-                    #expect(content == "system-message-0")
-                } else {
-                    Issue.record("Expected system message in first prompt entry")
-                }
-
-                if case .user(let userParts, _) = first.prompt[1] {
-                    #expect(userParts.count == 1)
-                    if let part = userParts.first, case .text(let textPart) = part {
-                        #expect(textPart.text == "new input from prepareStep")
-                    } else {
-                        Issue.record("Expected text user content in first prompt")
-                    }
-                } else {
-                    Issue.record("Expected user message in first prompt entry")
-                }
-            }
-
-            let second = calls[1]
-            if let choice = second.toolChoice {
-                #expect(choice == .auto)
-            }
-            #expect(second.tools?.isEmpty ?? true)
-            #expect(second.prompt.count == 4)
-            if second.prompt.count == 4 {
-                if case .system(let systemContent, _) = second.prompt[0] {
-                    #expect(systemContent == "system-message-1")
-                }
-                if case .user(let userParts, _) = second.prompt[1] {
-                    #expect(userParts.count == 1)
-                    if let part = userParts.first, case .text(let textPart) = part {
-                        #expect(textPart.text == "test-input")
-                    } else {
-                        Issue.record("Expected text in second prompt user message")
-                    }
-                }
-                if case .assistant(let assistantParts, _) = second.prompt[2] {
-                    #expect(assistantParts.contains(where: { part in
-                        if case .toolCall(let callPart) = part {
-                            return callPart.toolName == "tool1"
-                        }
-                        return false
-                    }))
-                }
-                if case .tool(let toolParts, _) = second.prompt[3] {
-                    var found = false
-                    for part in toolParts {
-                        if case .toolResult(let resultPart) = part, resultPart.toolName == "tool1" {
-                            found = true
-                            break
-                        }
-                    }
-                    #expect(found)
-            }
-        }
-    }
-    }
-
-    @Test("prepareStep result text uses last step")
-    func prepareStepResultText() async throws {
-        let scenario = try await runPrepareStepScenario()
         #expect(scenario.result.text == "Hello, world!")
-    }
-
-    @Test("prepareStep result toolCalls empty for last step")
-    func prepareStepResultToolCallsEmpty() async throws {
-        let scenario = try await runPrepareStepScenario()
-        #expect(scenario.result.toolCalls.isEmpty)
-    }
-
-    @Test("prepareStep result toolResults empty for last step")
-    func prepareStepResultToolResultsEmpty() async throws {
-        let scenario = try await runPrepareStepScenario()
-        #expect(scenario.result.toolResults.isEmpty)
-    }
-
-    @Test("prepareStep response messages aggregate all steps")
-    func prepareStepResponseMessages() async throws {
-        let scenario = try await runPrepareStepScenario()
-        let messages = scenario.result.response.messages
-        #expect(messages.count == 3)
-
-        if messages.count == 3 {
-            if case .assistant(let firstAssistant) = messages[0], case .parts(let parts) = firstAssistant.content {
-                #expect(parts.contains(where: { part in
-                    if case .toolCall(let call) = part {
-                        return call.toolName == "tool1"
-                    }
-                    return false
-                }))
-            } else {
-                Issue.record("Expected assistant message with tool-call in first response entry")
-            }
-
-            if case .tool(let toolMessage) = messages[1] {
-                #expect(toolMessage.content.contains(where: { part in
-                    if case .toolResult(let resultPart) = part {
-                        return resultPart.toolName == "tool1"
-                    }
-                    return false
-                }))
-            } else {
-                Issue.record("Expected tool message in second response entry")
-            }
-
-            if case .assistant(let finalAssistant) = messages[2] {
-                switch finalAssistant.content {
-                case .parts(let parts):
-                    #expect(parts.contains(where: { part in
-                        if case .text(let textPart) = part {
-                            return textPart.text == "Hello, world!"
-                        }
-                        return false
-                    }))
-                case .text(let text):
-                    #expect(text == "Hello, world!")
-                }
-            } else {
-                Issue.record("Expected assistant message in final response entry")
-            }
-        }
-    }
-
-    @Test("prepareStep totalUsage aggregates all steps")
-    func prepareStepTotalUsage() async throws {
-        let scenario = try await runPrepareStepScenario()
-        let usage = scenario.result.totalUsage
-        #expect(usage.inputTokens == 13)
-        #expect(usage.outputTokens == 15)
-        #expect(usage.totalTokens == 28)
-    }
-
-    @Test("prepareStep usage equals final step usage")
-    func prepareStepFinalUsage() async throws {
-        let scenario = try await runPrepareStepScenario()
-        let usage = scenario.result.usage
-        #expect(usage.inputTokens == 3)
-        #expect(usage.outputTokens == 10)
-        #expect(usage.totalTokens == 13)
-    }
-
-    @Test("prepareStep steps include all results")
-    func prepareStepStepsIncludeAllResults() async throws {
-        let scenario = try await runPrepareStepScenario()
-        let steps = scenario.result.steps
-        #expect(steps.count == 2)
-        if steps.count == 2 {
-            let first = steps[0]
-            #expect(first.finishReason == .toolCalls)
-            #expect(first.toolCalls.count == 1)
-            #expect(first.toolResults.count == 1)
-
-            let second = steps[1]
-            #expect(second.finishReason == .stop)
-            #expect(second.toolCalls.isEmpty)
-            #expect(second.toolResults.isEmpty)
-            #expect(second.text == "Hello, world!")
-        }
-    }
-
-    @Test("prepareStep onStepFinish invoked per step")
-    func prepareStepOnStepFinish() async throws {
-        let scenario = try await runPrepareStepScenario()
+        #expect(scenario.result.steps.count == 2)
         #expect(scenario.onStepFinishSnapshots.count == 2)
-    }
-
-    @Test("prepareStep content reflects last step")
-    func prepareStepContentFromLastStep() async throws {
-        let scenario = try await runPrepareStepScenario()
-        #expect(scenario.result.content.count == 1)
-        if let first = scenario.result.content.first, case .text(let text, _) = first {
-            #expect(text == "Hello, world!")
-        } else {
-            Issue.record("Expected text content from final step")
-        }
     }
 
     // MARK: - options.stopWhen with multiple conditions
@@ -1974,14 +1678,14 @@ private struct StepSnapshot: Sendable {
 }
 
 private struct StopWhenScenario: Sendable {
-    let result: DefaultGenerateTextResult<JSONValue>
-    let finishEvent: GenerateTextFinishEvent?
+    let result: DefaultGenerateTextResult<String>
+    let finishEvent: GenerateTextEndEvent?
     let stepSnapshots: [StepSnapshot]
 }
 
 private extension GenerateTextTests {
     func runTwoStepStopWhenScenario() async throws -> StopWhenScenario {
-        let finishRecorder = ValueRecorder<GenerateTextFinishEvent>()
+        let finishRecorder = ValueRecorder<GenerateTextEndEvent>()
         let stepRecorder = ValueRecorder<StepSnapshot>()
         let counter = IntCounter()
 
@@ -2005,7 +1709,7 @@ private extension GenerateTextTests {
             )
         ]
 
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .function { options in
                 let current = await counter.next()
                 switch current {
@@ -2015,18 +1719,18 @@ private extension GenerateTextTests {
                     }
                     #expect(options.toolChoice == .auto)
 
-                    let expectedPrompt: LanguageModelV3Prompt = [
+                    let expectedPrompt: LanguageModelV4Prompt = [
                         .user(
-                            content: [.text(LanguageModelV3TextPart(text: "test-input", providerOptions: nil))],
+                            content: [.text(LanguageModelV4TextPart(text: "test-input", providerOptions: nil))],
                             providerOptions: nil
                         )
                     ]
                     #expect(options.prompt == expectedPrompt)
 
-                    return LanguageModelV3GenerateResult(
+                    return LanguageModelV4GenerateResult(
                         content: [
-                            LanguageModelV3Content.toolCall(
-                                LanguageModelV3ToolCall(
+                            LanguageModelV4Content.toolCall(
+                                LanguageModelV4ToolCall(
                                     toolCallId: "call-1",
                                     toolName: "tool1",
                                     input: #"{ "value": "value" }"#
@@ -2034,24 +1738,24 @@ private extension GenerateTextTests {
                             )
                         ],
                         finishReason: .toolCalls,
-                        usage: LanguageModelV3Usage(
+                        usage: LanguageModelV4Usage(
                             inputTokens: .init(total: 10),
                             outputTokens: .init(total: 5)
                         ),
-                        response: LanguageModelV3ResponseInfo(
+                        response: LanguageModelV4ResponseInfo(
                             id: "test-id-1-from-model",
                             timestamp: Date(timeIntervalSince1970: 0),
                             modelId: "test-response-model-id"
                         )
                     )
                 case 1:
-                    return LanguageModelV3GenerateResult(
+                    return LanguageModelV4GenerateResult(
                         content: [
                             textContent("Hello, world!")
                         ],
                         finishReason: .stop,
                         usage: testUsage,
-                        response: LanguageModelV3ResponseInfo(
+                        response: LanguageModelV4ResponseInfo(
                             id: "test-id-2-from-model",
                             timestamp: Date(timeIntervalSince1970: 10),
                             modelId: "test-response-model-id",
@@ -2064,12 +1768,12 @@ private extension GenerateTextTests {
             }
         )
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             tools: tools,
             prompt: "test-input",
-            stopWhen: [stepCountIs(3)],
-            onStepFinish: { step in
+            stopWhen: [isStepCount(3)],
+            onStepEnd: { step in
                 let snapshot = StepSnapshot(
                     finishReason: step.finishReason,
                     text: step.text,
@@ -2085,7 +1789,7 @@ private extension GenerateTextTests {
                 )
                 await stepRecorder.append(snapshot)
             },
-            onFinish: { event in
+            onEnd: { event in
                 await finishRecorder.append(event)
             }
         )
@@ -2097,10 +1801,10 @@ private extension GenerateTextTests {
     }
 
     func runPrepareStepScenario() async throws -> PrepareStepScenario {
-        let finishRecorder = ValueRecorder<GenerateTextFinishEvent>()
+        let finishRecorder = ValueRecorder<GenerateTextEndEvent>()
         let stepRecorder = ValueRecorder<StepSnapshot>()
         let prepareRecorder = ValueRecorder<PrepareStepCallSnapshot>()
-        let doGenerateRecorder = ValueRecorder<LanguageModelV3CallOptions>()
+        let doGenerateRecorder = ValueRecorder<LanguageModelV4CallOptions>()
         let counter = IntCounter()
 
         let tools: ToolSet = [
@@ -2112,7 +1816,7 @@ private extension GenerateTextTests {
                         if case .user(let userMessage) = options.messages[0] {
                             switch userMessage.content {
                             case .text(let text):
-                                #expect(text == "test-input")
+                                #expect(text == "new input from prepareStep")
                             case .parts:
                                 Issue.record("Expected text user message in prepare step scenario")
                             }
@@ -2123,16 +1827,16 @@ private extension GenerateTextTests {
             )
         ]
 
-        let trueModel = MockLanguageModelV3(
+        let trueModel = MockLanguageModelV4(
             doGenerate: .function { options in
                 await doGenerateRecorder.append(options)
                 let index = await counter.next()
                 switch index {
                 case 0:
-                    return LanguageModelV3GenerateResult(
+                    return LanguageModelV4GenerateResult(
                         content: [
-                            LanguageModelV3Content.toolCall(
-                                LanguageModelV3ToolCall(
+                            LanguageModelV4Content.toolCall(
+                                LanguageModelV4ToolCall(
                                     toolCallId: "call-1",
                                     toolName: "tool1",
                                     input: #"{ "value": "value" }"#
@@ -2140,22 +1844,22 @@ private extension GenerateTextTests {
                             )
                         ],
                         finishReason: .toolCalls,
-                        usage: LanguageModelV3Usage(
+                        usage: LanguageModelV4Usage(
                             inputTokens: .init(total: 10),
                             outputTokens: .init(total: 5)
                         ),
-                        response: LanguageModelV3ResponseInfo(
+                        response: LanguageModelV4ResponseInfo(
                             id: "test-id-1-from-model",
                             timestamp: Date(timeIntervalSince1970: 0),
                             modelId: "test-response-model-id"
                         )
                     )
                 case 1:
-                    return LanguageModelV3GenerateResult(
+                    return LanguageModelV4GenerateResult(
                         content: [textContent("Hello, world!")],
                         finishReason: .stop,
                         usage: testUsage,
-                        response: LanguageModelV3ResponseInfo(
+                        response: LanguageModelV4ResponseInfo(
                             id: "test-id-2-from-model",
                             timestamp: Date(timeIntervalSince1970: 10),
                             modelId: "test-response-model-id",
@@ -2170,11 +1874,11 @@ private extension GenerateTextTests {
 
         let baseModel = makeModelWithFiles()
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(baseModel),
+        let result = try await generateText(
+            model: baseModel,
             tools: tools,
             prompt: "test-input",
-            stopWhen: [stepCountIs(3)],
+            stopWhen: [isStepCount(3)],
             prepareStep: { options in
                 let snapshot = PrepareStepCallSnapshot(
                     stepNumber: options.stepNumber,
@@ -2190,9 +1894,9 @@ private extension GenerateTextTests {
                         .user(UserModelMessage(content: .text("new input from prepareStep")))
                     ]
                     return PrepareStepResult(
-                        model: .v3(trueModel),
+                        model: trueModel,
                         toolChoice: .tool(toolName: "tool1"),
-                        system: "system-message-0",
+                        instructions: "system-message-0",
                         messages: newMessages
                     )
                 }
@@ -2200,15 +1904,15 @@ private extension GenerateTextTests {
                 if options.stepNumber == 1 {
                     #expect(options.steps.count == 1)
                     return PrepareStepResult(
-                        model: .v3(trueModel),
+                        model: trueModel,
                         activeTools: [],
-                        system: "system-message-1"
+                        instructions: "system-message-1"
                     )
                 }
 
                 return nil
             },
-            onStepFinish: { step in
+            onStepEnd: { step in
                 let snapshot = StepSnapshot(
                     finishReason: step.finishReason,
                     text: step.text,
@@ -2224,7 +1928,7 @@ private extension GenerateTextTests {
                 )
                 await stepRecorder.append(snapshot)
             },
-            onFinish: { event in
+            onEnd: { event in
                 await finishRecorder.append(event)
             }
         )
@@ -2268,16 +1972,16 @@ private extension GenerateTextTests {
 
         let counter = IntCounter()
 
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doGenerate: .function { _ in
                 let index = await counter.next()
                 guard index == 0 else {
                     throw NSError(domain: "StopConditionsScenario", code: 1, userInfo: nil)
                 }
-                return LanguageModelV3GenerateResult(
+                return LanguageModelV4GenerateResult(
                     content: [
-                        LanguageModelV3Content.toolCall(
-                            LanguageModelV3ToolCall(
+                        LanguageModelV4Content.toolCall(
+                            LanguageModelV4ToolCall(
                                 toolCallId: "call-1",
                                 toolName: "tool1",
                                 input: #"{ "value": "value" }"#
@@ -2285,11 +1989,11 @@ private extension GenerateTextTests {
                         )
                     ],
                     finishReason: .toolCalls,
-                    usage: LanguageModelV3Usage(
+                    usage: LanguageModelV4Usage(
                         inputTokens: .init(total: 10),
                         outputTokens: .init(total: 5)
                     ),
-                    response: LanguageModelV3ResponseInfo(
+                    response: LanguageModelV4ResponseInfo(
                         id: "test-id-1-from-model",
                         timestamp: Date(timeIntervalSince1970: 0),
                         modelId: "test-response-model-id"
@@ -2298,8 +2002,8 @@ private extension GenerateTextTests {
             }
         )
 
-        let result: DefaultGenerateTextResult<JSONValue> = try await generateText(
-            model: .v3(model),
+        let result = try await generateText(
+            model: model,
             tools: tools,
             prompt: "test-input",
             stopWhen: [
@@ -2339,10 +2043,10 @@ private struct PrepareStepCallSnapshot: Sendable {
 }
 
 private struct PrepareStepScenario: Sendable {
-    let result: DefaultGenerateTextResult<JSONValue>
-    let finishEvent: GenerateTextFinishEvent?
+    let result: DefaultGenerateTextResult<String>
+    let finishEvent: GenerateTextEndEvent?
     let onStepFinishSnapshots: [StepSnapshot]
-    let doGenerateCalls: [LanguageModelV3CallOptions]
+    let doGenerateCalls: [LanguageModelV4CallOptions]
     let prepareSnapshots: [PrepareStepCallSnapshot]
 }
 
@@ -2353,7 +2057,7 @@ private struct StopConditionCallSnapshot: Sendable {
 }
 
 private struct StopConditionsScenario: Sendable {
-    let result: DefaultGenerateTextResult<JSONValue>
+    let result: DefaultGenerateTextResult<String>
     let stopConditionSnapshots: [StopConditionCallSnapshot]
 }
 

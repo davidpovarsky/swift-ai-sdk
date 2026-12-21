@@ -53,15 +53,15 @@ public let xaiFileSearchArgsSchema = FlexibleSchema(
                 }
 
                 var maxNumResults: Int? = nil
-                if let rawMax = dict["maxNumResults"], rawMax != .null {
-                    guard case .number(let value) = rawMax else {
+                if let rawMax = dict["maxNumResults"] {
+                    guard case .number(let number) = rawMax, let value = Int(exactly: number) else {
                         let error = SchemaValidationIssuesError(
                             vendor: "xai",
                             issues: "maxNumResults must be a number"
                         )
                         return .failure(error: TypeValidationError.wrap(value: rawMax, cause: error))
                     }
-                    maxNumResults = Int(value)
+                    maxNumResults = value
                 }
 
                 return .success(value: XAIFileSearchArgs(
@@ -74,12 +74,6 @@ public let xaiFileSearchArgsSchema = FlexibleSchema(
         }
     )
 )
-
-private let emptyObjectJSONSchema: JSONValue = .object([
-    "type": .string("object"),
-    "additionalProperties": .bool(false),
-    "properties": .object([:])
-])
 
 private let fileSearchOutputJSONSchema: JSONValue = .object([
     "type": .string("object"),
@@ -102,7 +96,7 @@ private let fileSearchOutputJSONSchema: JSONValue = .object([
                         "properties": .object([
                             "fileId": .object(["type": .string("string")]),
                             "filename": .object(["type": .string("string")]),
-                            "score": .object(["type": .string("number")]),
+                            "score": .object(["type": .string("number"), "minimum": .number(0), "maximum": .number(1)]),
                             "text": .object(["type": .string("string")])
                         ])
                     ])
@@ -112,13 +106,13 @@ private let fileSearchOutputJSONSchema: JSONValue = .object([
     ])
 ])
 
-public let xaiFileSearchToolFactory = createProviderToolFactoryWithOutputSchema(
+public let xaiFileSearchToolFactory = createProviderExecutedToolFactory(
     id: "xai.file_search",
     name: "file_search",
-    inputSchema: FlexibleSchema(jsonSchema(emptyObjectJSONSchema)),
+    inputSchema: hostedToolInputSchema,
     outputSchema: FlexibleSchema(jsonSchema(fileSearchOutputJSONSchema))
 ) { (args: XAIFileSearchArgs) in
-    var options = ProviderToolFactoryWithOutputSchemaOptions()
+    var options = ProviderExecutedToolFactoryOptions()
 
     var payload: [String: JSONValue] = [
         "vectorStoreIds": .array(args.vectorStoreIds.map(JSONValue.string))

@@ -5,7 +5,7 @@ import AISDKProviderUtils
 //=== Upstream Reference ====================================================//
 //===----------------------------------------------------------------------===//
 // Inspired by packages/fal/src/fal-config.ts
-// Upstream commit: 77db222ee
+// Upstream commit: 8a5233b15b1e69573d63faee6cd0014559252ee4
 //===----------------------------------------------------------------------===//
 
 public struct FalConfig: Sendable {
@@ -21,14 +21,14 @@ public struct FalConfig: Sendable {
 
     public let provider: String
     public let url: @Sendable (RequestOptions) -> String
-    public let headers: @Sendable () -> [String: String?]
+    public let headers: @Sendable () throws -> [String: String?]
     public let fetch: FetchFunction?
     public let currentDate: @Sendable () -> Date
 
     public init(
         provider: String,
         url: @escaping @Sendable (RequestOptions) -> String,
-        headers: @escaping @Sendable () -> [String: String?],
+        headers: @escaping @Sendable () throws -> [String: String?],
         fetch: FetchFunction?,
         currentDate: @escaping @Sendable () -> Date = { Date() }
     ) {

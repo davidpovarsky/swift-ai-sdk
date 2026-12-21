@@ -2,10 +2,75 @@ import Foundation
 import Testing
 import AISDKProvider
 import AISDKProviderUtils
-@testable import AmazonBedrockProvider
+import AmazonBedrockProvider
 
 @Suite("BedrockChatLanguageModel")
 struct BedrockChatLanguageModelTests {
+    @Test("Instruction JSON extraction preserves combining marks and braces across stream deltas")
+    func unicodeJSON() async throws {
+        let json = "{\"x\":\"\u{0301}}tail\"}"
+        let response = try BedrockTestServer(json: .object([
+            "output": .object(["message": .object(["role": .string("assistant"), "content": .array([.object(["text": .string("prefix " + json + " suffix")])])])]),
+            "stopReason": .string("end_turn"), "usage": .object(["inputTokens": .number(1), "outputTokens": .number(1), "totalTokens": .number(2)])
+        ]))
+        let options = LanguageModelV4CallOptions(prompt: [], responseFormat: .json(schema: .object(["type": .string("object")]), name: nil, description: nil))
+        let result = try await response.provider().chat(modelId: "anthropic.claude-sonnet-5-5").doGenerate(options: options)
+        #expect(result.content == [.text(.init(text: json))])
+        for deltas in [["prefix " + json + " suffix"], ["prefix {\"x\":\"", "\u{0301}}tail\"} suffix"]] {
+            let frames = try deltas.map { try BedrockTestEventStream.jsonMessage(eventType: "contentBlockDelta", payload: ["contentBlockIndex": 0, "delta": ["text": $0]]) }
+            let server = BedrockTestServer(data: frames.reduce(into: Data()) { $0.append($1) }, headers: ["content-type": "application/vnd.amazon.eventstream"])
+            let stream = try await server.provider().chat(modelId: "anthropic.claude-sonnet-5-5").doStream(options: options)
+            let parts = try await convertReadableStreamToArray(stream.stream)
+            let text = parts.compactMap { part -> String? in
+                if case .textDelta(_, let delta, _) = part { return delta }
+                return nil
+            }.joined()
+            #expect(text == json)
+        }
+    }
+
+    @Test("Invalid usage numbers remain raw in generated and streamed responses", arguments: [false, true])
+    func unknownUsage(_ streaming: Bool) async throws {
+        let raw: JSONValue = .object(["inputTokens": .number(1.5), "outputTokens": .number(1e100), "totalTokens": .number(1e100), "cacheReadInputTokens": .number(0.5), "cacheWriteInputTokens": .number(1e100)])
+        let usage: LanguageModelV4Usage
+        if streaming {
+            let frame = try BedrockTestEventStream.jsonMessage(eventType: "metadata", payload: ["usage": ["inputTokens": 1.5, "outputTokens": 1e100, "totalTokens": 1e100, "cacheReadInputTokens": 0.5, "cacheWriteInputTokens": 1e100]])
+            let server = BedrockTestServer(data: frame, headers: ["content-type": "application/vnd.amazon.eventstream"])
+            let result = try await server.provider().chat(modelId: "model").doStream(options: .init(prompt: []))
+            let parts = try await convertReadableStreamToArray(result.stream)
+            guard case .finish(_, let value, _)? = parts.last else { Issue.record("Expected finish"); return }
+            usage = value
+        } else {
+            let server = try BedrockTestServer(json: .object(["output": .object(["message": .object(["role": .string("assistant"), "content": .array([])])]), "stopReason": .string("end_turn"), "usage": raw]))
+            usage = try await server.provider().chat(modelId: "model").doGenerate(options: .init(prompt: [])).usage
+        }
+        #expect(usage.inputTokens.total == nil)
+        #expect(usage.inputTokens.noCache == nil)
+        #expect(usage.inputTokens.cacheRead == nil)
+        #expect(usage.inputTokens.cacheWrite == nil)
+        #expect(usage.outputTokens.total == nil)
+        #expect(usage.raw == raw)
+    }
+
+    @Test("Token budgets reject fractional and unrepresentable values", arguments: [1.5, 1e100])
+    func invalidThinkingBudget(_ budget: Double) async throws {
+        let server = try BedrockTestServer()
+        await #expect(throws: InvalidArgumentError.self) {
+            _ = try await server.provider().chat(modelId: "anthropic.claude-3-haiku").doGenerate(options: .init(prompt: [], providerOptions: ["amazonBedrock": ["reasoningConfig": .object(["type": .string("enabled"), "budgetTokens": .number(budget)])]]))
+        }
+    }
+
+    @Test("Usage sums exceeding Int remain unknown")
+    func usageOverflow() async throws {
+        let raw: JSONValue = .object(["inputTokens": .number(9e18), "outputTokens": .number(1), "totalTokens": .number(1.8e19), "cacheReadInputTokens": .number(9e18)])
+        let server = try BedrockTestServer(json: .object(["output": .object(["message": .object(["role": .string("assistant"), "content": .array([])])]), "stopReason": .string("end_turn"), "usage": raw]))
+        let usage = try await server.provider().chat(modelId: "model").doGenerate(options: .init(prompt: [])).usage
+        #expect(usage.inputTokens.total == nil)
+        #expect(usage.inputTokens.noCache == 9_000_000_000_000_000_000)
+        #expect(usage.outputTokens.total == 1)
+        #expect(usage.raw == raw)
+    }
+
     actor RequestCapture {
         private(set) var request: URLRequest?
         func store(_ request: URLRequest) { self.request = request }
@@ -15,7 +80,7 @@ struct BedrockChatLanguageModelTests {
     private let baseURL = "https://bedrock-runtime.us-east-1.amazonaws.com"
     private let modelId: BedrockChatModelId = "anthropic.claude-3-haiku-20240307-v1:0"
 
-    private var testPrompt: LanguageModelV3Prompt {
+    private var testPrompt: LanguageModelV4Prompt {
         [
             .system(content: "System Prompt", providerOptions: nil),
             .user(content: [.text(.init(text: "Hello"))], providerOptions: nil),
@@ -49,15 +114,7 @@ struct BedrockChatLanguageModelTests {
         headers: [String: String?] = [:],
         fetch: @escaping FetchFunction
     ) -> BedrockChatLanguageModel {
-        BedrockChatLanguageModel(
-            modelId: modelId,
-            config: .init(
-                baseURL: { baseURL },
-                headers: { headers },
-                fetch: fetch,
-                generateId: { "test-id" }
-            )
-        )
+        createAmazonBedrock(settings: .init(region: "us-east-1", apiKey: "test-key", baseURL: baseURL, headers: headers.compactMapValues { $0 }, fetch: fetch, generateId: { "test-id" })).chat(modelId: modelId)
     }
 
     private func decodeRequestJSON(_ request: URLRequest) -> [String: Any]? {
@@ -131,10 +188,10 @@ struct BedrockChatLanguageModelTests {
         let result = try await model.doStream(options: .init(prompt: testPrompt, includeRawChunks: false))
         let parts = try await convertReadableStreamToArray(result.stream)
 
-        let expectedUsage = LanguageModelV3Usage(
+        let expectedUsage = LanguageModelV4Usage(
             inputTokens: .init(total: 4, noCache: 4, cacheRead: 0, cacheWrite: 0),
             outputTokens: .init(total: 34, text: 34, reasoning: nil),
-            raw: .object(["inputTokens": .number(4), "outputTokens": .number(34), "totalTokens": .number(38)])
+            raw: .object(["inputTokens": .number(4), "outputTokens": .number(34), "totalTokens": .number(38), "metrics": .object(["latencyMs": .number(10)])])
         )
 
         #expect(parts == [
@@ -159,7 +216,7 @@ struct BedrockChatLanguageModelTests {
             return
         }
 
-        #expect(request.url?.absoluteString == "\(baseURL)/model/\(bedrockEncodeURIComponent(modelId.rawValue))/converse-stream")
+        #expect(request.url?.absoluteString == "\(baseURL)/model/\(modelId.rawValue.replacingOccurrences(of: ":", with: "%3A"))/converse-stream")
         #expect(body["system"] != nil)
         #expect(body["messages"] != nil)
         #expect(body["additionalModelResponseFieldPaths"] as? [String] == ["/delta/stop_sequence"])
@@ -255,7 +312,7 @@ struct BedrockChatLanguageModelTests {
         }
 
         let model = makeModel(modelId: modelId, fetch: fetch)
-        let tools: [LanguageModelV3Tool] = [
+        let tools: [LanguageModelV4Tool] = [
             .function(.init(
                 name: "test-tool",
                 inputSchema: .object([
@@ -364,6 +421,10 @@ struct BedrockChatLanguageModelTests {
             finishReason: .init(unified: .stop, raw: "tool_use"),
             usage: .init(),
             providerMetadata: [
+                "amazonBedrock": [
+                    "isJsonResponseFromTool": .bool(true),
+                    "stopSequence": .null,
+                ],
                 "bedrock": [
                     "isJsonResponseFromTool": .bool(true),
                     "stopSequence": .null,

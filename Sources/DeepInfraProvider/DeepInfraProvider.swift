@@ -3,6 +3,8 @@ import AISDKProvider
 import AISDKProviderUtils
 import OpenAICompatibleProvider
 
+public typealias DeepInfraErrorData = OpenAICompatibleErrorData
+
 //===----------------------------------------------------------------------===//
 //=== Upstream Reference ====================================================//
 //===----------------------------------------------------------------------===//
@@ -29,7 +31,7 @@ public struct DeepInfraProviderSettings: Sendable {
     }
 }
 
-public final class DeepInfraProvider: ProviderV3 {
+public final class DeepInfraProvider: ProviderV4 {
     private let chatFactory: @Sendable (DeepInfraChatModelId) -> OpenAICompatibleChatLanguageModel
     private let completionFactory: @Sendable (DeepInfraCompletionModelId) -> OpenAICompatibleCompletionLanguageModel
     private let embeddingFactory: @Sendable (DeepInfraEmbeddingModelId) -> OpenAICompatibleEmbeddingModel
@@ -47,27 +49,27 @@ public final class DeepInfraProvider: ProviderV3 {
         self.imageFactory = imageFactory
     }
 
-    public func languageModel(modelId: String) throws -> any LanguageModelV3 {
+    public func languageModel(modelId: String) throws -> any LanguageModelV4 {
         chatFactory(DeepInfraChatModelId(rawValue: modelId))
     }
 
-    public func chatModel(modelId: String) throws -> any LanguageModelV3 {
+    public func chatModel(modelId: String) throws -> any LanguageModelV4 {
         try languageModel(modelId: modelId)
     }
 
-    public func completionModel(modelId: String) throws -> any LanguageModelV3 {
+    public func completionModel(modelId: String) throws -> any LanguageModelV4 {
         completionFactory(DeepInfraCompletionModelId(rawValue: modelId))
     }
 
-    public func textEmbeddingModel(modelId: String) throws -> any EmbeddingModelV3<String> {
+    public func embeddingModel(modelId: String) throws -> any EmbeddingModelV4 {
         embeddingFactory(DeepInfraEmbeddingModelId(rawValue: modelId))
     }
 
-    public func imageModel(modelId: String) throws -> any ImageModelV3 {
+    public func imageModel(modelId: String) throws -> any ImageModelV4 {
         imageFactory(DeepInfraImageModelId(rawValue: modelId))
     }
 
-    public func callAsFunction(_ modelId: String) throws -> any LanguageModelV3 {
+    public func callAsFunction(_ modelId: String) throws -> any LanguageModelV4 {
         try languageModel(modelId: modelId)
     }
 
@@ -88,51 +90,11 @@ public final class DeepInfraProvider: ProviderV3 {
     }
 }
 
-private func defaultDeepInfraFetchFunction() -> FetchFunction {
-    { request in
-        let session = URLSession.shared
-
-        if #available(macOS 12.0, iOS 15.0, tvOS 15.0, watchOS 8.0, *) {
-            let (bytes, response) = try await session.bytes(for: request)
-            let stream = AsyncThrowingStream<Data, Error> { continuation in
-                Task {
-                    var buffer = Data()
-                    buffer.reserveCapacity(16_384)
-
-                    do {
-                        for try await byte in bytes {
-                            buffer.append(byte)
-
-                            if buffer.count >= 16_384 {
-                                continuation.yield(buffer)
-                                buffer.removeAll(keepingCapacity: true)
-                            }
-                        }
-
-                        if !buffer.isEmpty {
-                            continuation.yield(buffer)
-                        }
-
-                        continuation.finish()
-                    } catch {
-                        continuation.finish(throwing: error)
-                    }
-                }
-            }
-
-            return FetchResponse(body: .stream(stream), urlResponse: response)
-        } else {
-            let (data, response) = try await session.data(for: request)
-            return FetchResponse(body: .data(data), urlResponse: response)
-        }
-    }
-}
-
 private func createDeepInfraAuthFetch(
     apiKey: String?,
     customFetch: FetchFunction?
 ) -> FetchFunction {
-    let baseFetch = customFetch ?? defaultDeepInfraFetchFunction()
+    let baseFetch = customFetch ?? defaultFetchFunction()
 
     return { request in
         var modified = request
@@ -154,7 +116,7 @@ private func createDeepInfraAuthFetch(
     }
 }
 
-public func createDeepInfraProvider(settings: DeepInfraProviderSettings = .init()) -> DeepInfraProvider {
+public func createDeepInfra(settings: DeepInfraProviderSettings = .init()) -> DeepInfraProvider {
     let baseURL = withoutTrailingSlash(settings.baseURL) ?? "https://api.deepinfra.com/v1"
 
     let headersClosure: @Sendable () -> [String: String] = {
@@ -166,7 +128,7 @@ public func createDeepInfraProvider(settings: DeepInfraProviderSettings = .init(
             }
         }
 
-        return withUserAgentSuffix(baseHeaders, "ai-sdk/deepinfra/\(DEEPINFRA_VERSION)")
+        return withUserAgentSuffix(baseHeaders, "ai-sdk-deepinfra/\(DEEPINFRA_VERSION)")
     }
 
     let fetch = createDeepInfraAuthFetch(
@@ -184,7 +146,18 @@ public func createDeepInfraProvider(settings: DeepInfraProviderSettings = .init(
             headers: headersClosure,
             url: urlBuilder,
             fetch: fetch,
-            usagePostprocessor: fixDeepInfraUsageForGeminiModels
+            supportsStructuredOutputs: true,
+            convertUsage: { usage in
+                guard let usage else { return .init() }
+                let prompt = usage.promptTokens ?? 0
+                let completion = usage.completionTokens ?? 0
+                let cached = usage.promptTokensDetails?.cachedTokens ?? 0
+                let reasoning = usage.completionTokensDetails?.reasoningTokens ?? 0
+                return fixDeepInfraUsageForGeminiModels(.init(
+                    inputTokens: .init(total: prompt, noCache: prompt - cached, cacheRead: cached),
+                    outputTokens: .init(total: completion, text: max(0, completion - reasoning), reasoning: reasoning), raw: usage.raw
+                ))
+            }
         )
         return OpenAICompatibleChatLanguageModel(modelId: OpenAICompatibleChatModelId(rawValue: modelId.rawValue), config: config)
     }
@@ -228,12 +201,8 @@ public func createDeepInfraProvider(settings: DeepInfraProviderSettings = .init(
     )
 }
 
-/// Alias matching the upstream naming (`createDeepInfra`).
-public func createDeepInfra(settings: DeepInfraProviderSettings = .init()) -> DeepInfraProvider {
-    createDeepInfraProvider(settings: settings)
-}
 
-public let deepinfra = createDeepInfraProvider()
+public let deepInfra = createDeepInfra()
 
 // MARK: - DeepInfra-specific Usage Fix
 
@@ -244,29 +213,27 @@ public let deepinfra = createDeepInfraProvider()
 /// `completion_tokens_details.reasoning_tokens` separately. In OpenAI-compatible semantics,
 /// `completion_tokens` must include reasoning tokens.
 @Sendable
-private func fixDeepInfraUsageForGeminiModels(_ usage: LanguageModelV3Usage) -> LanguageModelV3Usage {
+private func fixDeepInfraUsageForGeminiModels(_ usage: LanguageModelV4Usage) -> LanguageModelV4Usage {
     guard let raw = usage.raw, case .object(var dict) = raw else {
         return usage
     }
 
-    guard case .number(let completionNumber) = dict["completion_tokens"] else {
-        return usage
-    }
-
     guard case .object(let completionDetails) = dict["completion_tokens_details"],
-          case .number(let reasoningNumber) = completionDetails["reasoning_tokens"] else {
+          case .number(let reasoningNumber) = completionDetails["reasoning_tokens"],
+          let reasoningTokens = Int(exactly: reasoningNumber), reasoningTokens != 0 else {
         return usage
     }
-
-    let completionTokens = Int(completionNumber)
-    let reasoningTokens = Int(reasoningNumber)
+    let completionTokens: Int
+    if case .number(let completionNumber) = dict["completion_tokens"], let value = Int(exactly: completionNumber) { completionTokens = value }
+    else { completionTokens = 0 }
 
     // If reasoning tokens exceed completion tokens, DeepInfra is returning invalid OpenAI-compatible usage.
     guard reasoningTokens > completionTokens else {
         return usage
     }
 
-    let correctedCompletionTokens = completionTokens + reasoningTokens
+    let (correctedCompletionTokens, overflow) = completionTokens.addingReportingOverflow(reasoningTokens)
+    guard !overflow else { return usage }
     dict["completion_tokens"] = .number(Double(correctedCompletionTokens))
 
     // Match upstream: only adjust total_tokens if present; remove if it was explicitly null.
@@ -278,7 +245,7 @@ private func fixDeepInfraUsageForGeminiModels(_ usage: LanguageModelV3Usage) -> 
 
     let promptTokens: Int
     if case .number(let promptNumber) = dict["prompt_tokens"] {
-        promptTokens = Int(promptNumber)
+        promptTokens = Int(exactly: promptNumber) ?? usage.inputTokens.total ?? 0
     } else {
         promptTokens = usage.inputTokens.total ?? 0
     }
@@ -286,12 +253,12 @@ private func fixDeepInfraUsageForGeminiModels(_ usage: LanguageModelV3Usage) -> 
     let cacheReadTokens: Int
     if case .object(let promptDetails) = dict["prompt_tokens_details"],
        case .number(let cachedNumber) = promptDetails["cached_tokens"] {
-        cacheReadTokens = Int(cachedNumber)
+        cacheReadTokens = Int(exactly: cachedNumber) ?? usage.inputTokens.cacheRead ?? 0
     } else {
         cacheReadTokens = usage.inputTokens.cacheRead ?? 0
     }
 
-    return LanguageModelV3Usage(
+    return LanguageModelV4Usage(
         inputTokens: .init(
             total: promptTokens,
             noCache: promptTokens - cacheReadTokens,

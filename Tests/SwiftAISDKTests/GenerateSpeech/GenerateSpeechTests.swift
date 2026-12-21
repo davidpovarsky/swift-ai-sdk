@@ -11,7 +11,7 @@ import Foundation
 @testable import SwiftAISDK
 
 private let audioData = Data([1, 2, 3, 4])
-private let mockAudioFile = DefaultGeneratedAudioFile(
+private let mockAudioFile = try! DefaultGeneratedAudioFile(
     data: audioData,
     mediaType: "audio/mp3"
 )
@@ -42,12 +42,12 @@ private func makeMockResult(
     modelId: String = "test-model-id",
     headers: [String: String]? = nil,
     providerMetadata: [String: [String: JSONValue]]? = nil
-) -> SpeechModelV3Result {
-    SpeechModelV3Result(
+) -> SpeechModelV4Result {
+    SpeechModelV4Result(
         audio: .binary(file.data),
-        warnings: warnings.map(convertSpeechWarningToV3),
+        warnings: warnings.map(convertSpeechWarningToV4),
         request: nil,
-        response: SpeechModelV3Result.ResponseInfo(
+        response: SpeechModelV4Result.ResponseInfo(
             timestamp: timestamp,
             modelId: modelId,
             headers: headers,
@@ -79,7 +79,7 @@ private func makeMockResultV4(
     )
 }
 
-private func convertSpeechWarningToV3(_ warning: SpeechWarning) -> SharedV3Warning {
+private func convertSpeechWarningToV4(_ warning: SpeechWarning) -> SharedV4Warning {
     switch warning {
     case let .unsupported(feature, details):
         return .unsupported(feature: feature, details: details)
@@ -94,6 +94,24 @@ private func convertSpeechWarningToV3(_ warning: SpeechWarning) -> SharedV3Warni
 
 @Suite(.serialized)
 struct GenerateSpeechTests {
+    @Test("speech uses response media type before the requested raw output format")
+    func responseMediaTypeFallback() async throws {
+        let model = MockSpeechModelV4 { _ in
+            makeMockResultV4(audio: mockAudioFile, headers: ["Content-Type": " Audio/L16; rate=16000 "])
+        }
+        let result = try await generateSpeech(model: model, text: sampleText, outputFormat: "pcm")
+        #expect(result.audio.data == audioData)
+        #expect(result.audio.mediaType == "audio/l16")
+        #expect(result.audio.format == "l16")
+    }
+
+    @Test("invalid audio formats fail with a typed response error")
+    func invalidAudioFormat() {
+        #expect(throws: InvalidResponseDataError.self) {
+            try DefaultGeneratedAudioFile(data: audioData, mediaType: "audio/")
+        }
+    }
+
     @Test("should send args to doGenerate")
     func shouldSendArgsToDoGenerate() async throws {
         let abortCalled = ValueBox(false)
@@ -102,9 +120,9 @@ struct GenerateSpeechTests {
             return false
         }
 
-        let capturedOptions = ValueBox<SpeechModelV3CallOptions?>(nil)
+        let capturedOptions = ValueBox<SpeechModelV4CallOptions?>(nil)
 
-        let model = MockSpeechModelV3 { options in
+        let model = MockSpeechModelV4 { options in
             capturedOptions.value = options
             return makeMockResult(audio: mockAudioFile)
         }
@@ -207,7 +225,7 @@ struct GenerateSpeechTests {
 
     @Test("should resolve string speech model IDs through V4 global provider")
     func shouldResolveStringSpeechModelThroughV4GlobalProvider() async throws {
-        let provider = customProviderV4(
+        let provider = customProvider(
             speechModels: [
                 "speech-model": MockSpeechModelV4(
                     provider: "v4-provider",
@@ -222,9 +240,9 @@ struct GenerateSpeechTests {
             ]
         )
 
-        let result = try await withGlobalProviderV4(provider, operation: {
+        let result = try await withGlobalProvider(provider, operation: {
             try await generateSpeech(
-                model: .string("speech-model"),
+                model: "speech-model",
                 text: sampleText
             )
         })
@@ -245,7 +263,7 @@ struct GenerateSpeechTests {
             ]
         ]
 
-        let model = MockSpeechModelV3 { _ in
+        let model = MockSpeechModelV4 { _ in
             makeMockResult(
                 audio: mockAudioFile,
                 warnings: warnings,
@@ -277,7 +295,7 @@ struct GenerateSpeechTests {
             recordedWarnings.value.append(warnings)
         }
 
-        let model = MockSpeechModelV3 { _ in
+        let model = MockSpeechModelV4 { _ in
             makeMockResult(audio: mockAudioFile, warnings: expectedWarnings)
         }
 
@@ -301,7 +319,7 @@ struct GenerateSpeechTests {
             recordedWarnings.value = warnings
         }
 
-        let model = MockSpeechModelV3 { _ in
+        let model = MockSpeechModelV4 { _ in
             makeMockResult(audio: mockAudioFile, warnings: [])
         }
 
@@ -315,7 +333,7 @@ struct GenerateSpeechTests {
 
     @Test("should return the audio data")
     func shouldReturnAudioData() async throws {
-        let model = MockSpeechModelV3 { _ in
+        let model = MockSpeechModelV4 { _ in
             makeMockResult(audio: mockAudioFile)
         }
 
@@ -333,12 +351,12 @@ struct GenerateSpeechTests {
 
     @Test("should throw NoSpeechGeneratedError when no audio is returned")
     func shouldThrowWhenNoAudio() async throws {
-        let emptyFile = DefaultGeneratedAudioFile(
+        let emptyFile = try DefaultGeneratedAudioFile(
             data: Data(),
             mediaType: "audio/mp3"
         )
 
-        let model = MockSpeechModelV3 { _ in
+        let model = MockSpeechModelV4 { _ in
             makeMockResult(
                 audio: emptyFile,
                 timestamp: testDate
@@ -365,7 +383,7 @@ struct GenerateSpeechTests {
 
     @Test("should include response headers in error when no audio generated")
     func shouldIncludeHeadersInError() async throws {
-        let emptyFile = DefaultGeneratedAudioFile(
+        let emptyFile = try DefaultGeneratedAudioFile(
             data: Data(),
             mediaType: "audio/mp3"
         )
@@ -376,7 +394,7 @@ struct GenerateSpeechTests {
             "user-agent": expectedUserAgent
         ]
 
-        let model = MockSpeechModelV3 { _ in
+        let model = MockSpeechModelV4 { _ in
             makeMockResult(
                 audio: emptyFile,
                 timestamp: testDate,
@@ -405,7 +423,7 @@ struct GenerateSpeechTests {
     func shouldReturnResponseMetadata() async throws {
         let headers = ["x-test": "value"]
 
-        let model = MockSpeechModelV3 { _ in
+        let model = MockSpeechModelV4 { _ in
             makeMockResult(
                 audio: mockAudioFile,
                 timestamp: testDate,
@@ -429,18 +447,18 @@ struct GenerateSpeechTests {
 
 // MARK: - Mock Speech Model
 
-private final class MockSpeechModelV3: SpeechModelV3, @unchecked Sendable {
+private final class MockSpeechModelV4: SpeechModelV4, @unchecked Sendable {
     let specificationVersion: String
     let provider: String
     let modelId: String
 
-    private let generateHandler: @Sendable (SpeechModelV3CallOptions) async throws -> SpeechModelV3Result
+    private let generateHandler: @Sendable (SpeechModelV4CallOptions) async throws -> SpeechModelV4Result
 
     init(
-        specificationVersion: String = "v3",
+        specificationVersion: String = "v4",
         provider: String = "mock-provider",
         modelId: String = "test-model-id",
-        doGenerate: @escaping @Sendable (SpeechModelV3CallOptions) async throws -> SpeechModelV3Result
+        doGenerate: @escaping @Sendable (SpeechModelV4CallOptions) async throws -> SpeechModelV4Result
     ) {
         self.specificationVersion = specificationVersion
         self.provider = provider
@@ -448,7 +466,7 @@ private final class MockSpeechModelV3: SpeechModelV3, @unchecked Sendable {
         self.generateHandler = doGenerate
     }
 
-    func doGenerate(options: SpeechModelV3CallOptions) async throws -> SpeechModelV3Result {
+    func doGenerate(options: SpeechModelV4CallOptions) async throws -> SpeechModelV4Result {
         try await generateHandler(options)
     }
 }

@@ -2,21 +2,23 @@ import Foundation
 import AISDKProvider
 import AISDKProviderUtils
 
-public enum OpenAIChatLogprobsOption: Sendable, Equatable {
+public enum OpenAIChatLogprobsOption: Sendable, Equatable, Encodable {
     case bool(Bool)
-    case number(Double)
+    case number(Int)
+
+    public func encode(to encoder: Encoder) throws { try jsonValue.encode(to: encoder) }
 
     var jsonValue: JSONValue {
         switch self {
         case .bool(let flag):
             return .bool(flag)
         case .number(let value):
-            return .number(value)
+            return .number(Double(value))
         }
     }
 }
 
-public enum OpenAIChatReasoningEffort: String, Sendable {
+public enum OpenAIChatReasoningEffort: String, Sendable, Encodable {
     case none
     case minimal
     case low
@@ -26,37 +28,39 @@ public enum OpenAIChatReasoningEffort: String, Sendable {
     case max
 }
 
-public enum OpenAIChatServiceTier: String, Sendable {
+public enum OpenAIChatServiceTier: String, Sendable, Encodable {
     case auto
     case flex
     case priority
+    case fast
+    case ultrafast
     case `default`
 }
 
-public enum OpenAIChatTextVerbosity: String, Sendable {
+public enum OpenAIChatTextVerbosity: String, Sendable, Encodable {
     case low
     case medium
     case high
 }
 
-public enum OpenAIChatSystemMessageMode: Sendable, Equatable {
+public enum OpenAIChatSystemMessageMode: String, Sendable, Equatable, Encodable {
     case system
     case developer
     case remove
 }
 
-public enum OpenAIChatPromptCacheRetention: String, Sendable {
+public enum OpenAIChatPromptCacheRetention: String, Sendable, Encodable {
     case inMemory = "in_memory"
     case twentyFourHours = "24h"
 }
 
-public struct OpenAIChatProviderOptions: Sendable, Equatable {
+public struct OpenAILanguageModelChatOptions: Sendable, Equatable, Encodable {
     public var logitBias: [String: Double]?
     public var logprobs: OpenAIChatLogprobsOption?
     public var parallelToolCalls: Bool?
     public var user: String?
     public var reasoningEffort: OpenAIChatReasoningEffort?
-    public var maxCompletionTokens: Double?
+    public var maxCompletionTokens: Int?
     public var store: Bool?
     public var metadata: [String: String]?
     public var prediction: [String: JSONValue]?
@@ -76,7 +80,7 @@ public struct OpenAIChatProviderOptions: Sendable, Equatable {
         parallelToolCalls: Bool? = nil,
         user: String? = nil,
         reasoningEffort: OpenAIChatReasoningEffort? = nil,
-        maxCompletionTokens: Double? = nil,
+        maxCompletionTokens: Int? = nil,
         store: Bool? = nil,
         metadata: [String: String]? = nil,
         prediction: [String: JSONValue]? = nil,
@@ -111,16 +115,43 @@ public struct OpenAIChatProviderOptions: Sendable, Equatable {
     }
 }
 
-public typealias OpenAILanguageModelChatOptions = OpenAIChatProviderOptions
-public typealias OpenAIChatLanguageModelOptions = OpenAIChatProviderOptions
 
+private func tokenId(_ key: String) -> String? {
+    let whitespace = CharacterSet(charactersIn: "\u{9}\u{a}\u{b}\u{c}\u{d} \u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}")
+    let text = key.trimmingCharacters(in: whitespace)
+    let number: Double
+    if text.isEmpty { number = 0 }
+    else if text.hasPrefix("0x") || text.hasPrefix("0X") || text.hasPrefix("0b") || text.hasPrefix("0B") || text.hasPrefix("0o") || text.hasPrefix("0O") {
+        let radix = text.lowercased().hasPrefix("0x") ? 16 : (text.lowercased().hasPrefix("0b") ? 2 : 8)
+        var value = 0.0
+        guard text.count > 2 else { return nil }
+        for scalar in text.dropFirst(2).unicodeScalars {
+            let digit: UInt32
+            switch scalar.value {
+            case 48...57: digit = scalar.value - 48
+            case 65...70: digit = scalar.value - 55
+            case 97...102: digit = scalar.value - 87
+            default: return nil
+            }
+            guard digit < radix else { return nil }
+            value = value * Double(radix) + Double(digit)
+        }
+        number = value
+    } else {
+        guard text.range(of: #"^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z"#, options: .regularExpression) != nil,
+              let value = Double(text) else { return nil }
+        number = value
+    }
+    guard number.isFinite else { return nil }
+    return jsNumberString(number)
+}
 
 private let openAIChatProviderOptionsJSONSchema: JSONValue = .object([
     "type": .string("object"),
     "additionalProperties": .bool(true)
 ])
 
-let openAIChatProviderOptionsSchema = FlexibleSchema<OpenAIChatProviderOptions>(
+let openAIChatProviderOptionsSchema = FlexibleSchema<OpenAILanguageModelChatOptions>(
     Schema(
         jsonSchemaResolver: { openAIChatProviderOptionsJSONSchema },
         validator: { value in
@@ -131,7 +162,7 @@ let openAIChatProviderOptionsSchema = FlexibleSchema<OpenAIChatProviderOptions>(
                     return .failure(error: TypeValidationError.wrap(value: value, cause: error))
                 }
 
-                var result = OpenAIChatProviderOptions()
+                var result = OpenAILanguageModelChatOptions()
                 func field(_ key: String, message: String) throws -> JSONValue? {
                     guard let value = dict[key] else { return nil }
                     guard value != .null else {
@@ -148,18 +179,15 @@ let openAIChatProviderOptionsSchema = FlexibleSchema<OpenAIChatProviderOptions>(
                     }
                     var bias: [String: Double] = [:]
                     for (key, value) in entries {
-                        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if let keyNumber = Double(trimmedKey), keyNumber.isFinite {
-                            // ok
-                        } else {
+                        guard let token = tokenId(key) else {
                             let error = SchemaValidationIssuesError(vendor: "openai", issues: "logitBias keys must be numbers")
                             return .failure(error: TypeValidationError.wrap(value: value, cause: error))
                         }
-                        guard case .number(let number) = value else {
+                        guard case .number(let number) = value, number.isFinite else {
                             let error = SchemaValidationIssuesError(vendor: "openai", issues: "logitBias values must be numbers")
                             return .failure(error: TypeValidationError.wrap(value: value, cause: error))
                         }
-                        bias[key] = number
+                        bias[token] = number
                     }
                     result.logitBias = bias
                 }
@@ -168,8 +196,8 @@ let openAIChatProviderOptionsSchema = FlexibleSchema<OpenAIChatProviderOptions>(
                     switch logprobsValue {
                     case .bool(let flag):
                         result.logprobs = .bool(flag)
-                    case .number(let number):
-                        result.logprobs = .number(number)
+                    case .number(let number) where Int(exactly: number) != nil:
+                        result.logprobs = .number(Int(exactly: number)!)
                     default:
                         let error = SchemaValidationIssuesError(vendor: "openai", issues: "logprobs must be boolean or number")
                         return .failure(error: TypeValidationError.wrap(value: logprobsValue, cause: error))
@@ -202,11 +230,11 @@ let openAIChatProviderOptionsSchema = FlexibleSchema<OpenAIChatProviderOptions>(
                 }
 
                 if let maxCompletionTokens = try field("maxCompletionTokens", message: "maxCompletionTokens must be a number") {
-                    guard case .number(let number) = maxCompletionTokens else {
+                    guard case .number(let number) = maxCompletionTokens, let integer = Int(exactly: number) else {
                         let error = SchemaValidationIssuesError(vendor: "openai", issues: "maxCompletionTokens must be a number")
                         return .failure(error: TypeValidationError.wrap(value: maxCompletionTokens, cause: error))
                     }
-                    result.maxCompletionTokens = number
+                    result.maxCompletionTokens = integer
                 }
 
                 if let storeValue = try field("store", message: "store must be a boolean") {
@@ -249,10 +277,10 @@ let openAIChatProviderOptionsSchema = FlexibleSchema<OpenAIChatProviderOptions>(
                     result.prediction = entries
                 }
 
-                if let tierValue = try field("serviceTier", message: "serviceTier must be one of auto, flex, priority, default") {
+                if let tierValue = try field("serviceTier", message: "serviceTier must be one of auto, flex, priority, fast, ultrafast, default") {
                     guard case .string(let string) = tierValue,
                           let tier = OpenAIChatServiceTier(rawValue: string) else {
-                        let error = SchemaValidationIssuesError(vendor: "openai", issues: "serviceTier must be one of auto, flex, priority, default")
+                        let error = SchemaValidationIssuesError(vendor: "openai", issues: "serviceTier must be one of auto, flex, priority, fast, ultrafast, default")
                         return .failure(error: TypeValidationError.wrap(value: tierValue, cause: error))
                     }
                     result.serviceTier = tier

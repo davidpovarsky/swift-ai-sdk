@@ -80,7 +80,7 @@ private func computer20241022Args(for options: AnthropicComputerOptions) -> [Str
     return args
 }
 
-private let computer20241022Factory = createProviderToolFactory(
+private let computer20241022Factory = createProviderDefinedToolFactory(
     id: "anthropic.computer_20241022",
     name: "computer",
     inputSchema: computer20241022InputSchema
@@ -117,8 +117,13 @@ private let computer20241022Factory = createProviderToolFactory(
 ///
 /// Port of `@ai-sdk/anthropic/src/tool/computer_20241022.ts`.
 @discardableResult
-public func anthropicComputer20241022(_ options: AnthropicComputerOptions) -> Tool {
-    computer20241022Factory(.init(args: computer20241022Args(for: options)))
+public func anthropicComputer20241022(
+    _ args: AnthropicComputerOptions,
+    options: ProviderDefinedToolFactoryOptions = .init()
+) -> Tool {
+    var options = options
+    options.args.merge(computer20241022Args(for: args)) { _, value in value }
+    return computer20241022Factory(options)
 }
 
 // MARK: - Computer 20250124
@@ -159,7 +164,7 @@ private let computer20250124InputSchema = FlexibleSchema(
                     "type": .string("number")
                 ]),
                 "scroll_amount": .object([
-                    "type": .string("number")
+                    "type": .string("integer")
                 ]),
                 "scroll_direction": .object([
                     "type": .string("string"),
@@ -192,7 +197,7 @@ private func computer20250124Args(for options: AnthropicComputerOptions) -> [Str
     return args
 }
 
-private let computer20250124Factory = createProviderToolFactory(
+private let computer20250124Factory = createProviderDefinedToolFactory(
     id: "anthropic.computer_20250124",
     name: "computer",
     inputSchema: computer20250124InputSchema
@@ -239,8 +244,13 @@ private let computer20250124Factory = createProviderToolFactory(
 ///
 /// Port of `@ai-sdk/anthropic/src/tool/computer_20250124.ts`.
 @discardableResult
-public func anthropicComputer20250124(_ options: AnthropicComputerOptions) -> Tool {
-    computer20250124Factory(.init(args: computer20250124Args(for: options)))
+public func anthropicComputer20250124(
+    _ args: AnthropicComputerOptions,
+    options: ProviderDefinedToolFactoryOptions = .init()
+) -> Tool {
+    var options = options
+    options.args.merge(computer20250124Args(for: args)) { _, value in value }
+    return computer20250124Factory(options)
 }
 
 // MARK: - Computer 20251124
@@ -288,7 +298,7 @@ private let computer20251124InputSchema = FlexibleSchema(
                     "maxItems": .number(4)
                 ]),
                 "scroll_amount": .object([
-                    "type": .string("number")
+                    "type": .string("integer")
                 ]),
                 "scroll_direction": .object([
                     "type": .string("string"),
@@ -324,7 +334,7 @@ private func computer20251124Args(for options: AnthropicComputerOptions) -> [Str
     return args
 }
 
-private let computer20251124Factory = createProviderToolFactory(
+private let computer20251124Factory = createProviderDefinedToolFactory(
     id: "anthropic.computer_20251124",
     name: "computer",
     inputSchema: computer20251124InputSchema
@@ -346,6 +356,11 @@ private let computer20251124Factory = createProviderToolFactory(
 ///
 /// Port of `@ai-sdk/anthropic/src/tool/computer_20251124.ts`.
 @discardableResult
-public func anthropicComputer20251124(_ options: AnthropicComputerOptions) -> Tool {
-    computer20251124Factory(.init(args: computer20251124Args(for: options)))
+public func anthropicComputer20251124(
+    _ args: AnthropicComputerOptions,
+    options: ProviderDefinedToolFactoryOptions = .init()
+) -> Tool {
+    var options = options
+    options.args.merge(computer20251124Args(for: args)) { _, value in value }
+    return computer20251124Factory(options)
 }

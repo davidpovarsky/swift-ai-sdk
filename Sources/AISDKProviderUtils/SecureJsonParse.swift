@@ -22,6 +22,7 @@
 // THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import Foundation
+import AISDKProvider
 
 /// Error thrown when secure JSON parsing detects forbidden prototype properties.
 public struct SecureJsonParseError: Error, Equatable {
@@ -33,8 +34,8 @@ public struct SecureJsonParseError: Error, Equatable {
 }
 
 // Regular expressions to detect suspicious property names
-private let suspectProtoRx = try! NSRegularExpression(pattern: #""__proto__"\s*:"#)
-private let suspectConstructorRx = try! NSRegularExpression(pattern: #""constructor"\s*:"#)
+private let suspectProtoRx = try! NSRegularExpression(pattern: #""(?:_|\\u005[Ff])(?:_|\\u005[Ff])(?:p|\\u0070)(?:r|\\u0072)(?:o|\\u006[Ff])(?:t|\\u0074)(?:o|\\u006[Ff])(?:_|\\u005[Ff])(?:_|\\u005[Ff])"\s*:"#)
+private let suspectConstructorRx = try! NSRegularExpression(pattern: #""(?:c|\\u0063)(?:o|\\u006[Ff])(?:n|\\u006[Ee])(?:s|\\u0073)(?:t|\\u0074)(?:r|\\u0072)(?:u|\\u0075)(?:c|\\u0063)(?:t|\\u0074)(?:o|\\u006[Ff])(?:r|\\u0072)"\s*:"#)
 
 /// Securely parses a JSON string, protecting against prototype pollution attacks.
 ///
@@ -53,16 +54,15 @@ private let suspectConstructorRx = try! NSRegularExpression(pattern: #""construc
 ///
 /// Upstream reference: packages/provider-utils/src/secure-json-parse.ts
 public func secureJsonParse(_ text: String) throws -> Any {
-    // Parse normally using Foundation's JSONSerialization
     guard let data = text.data(using: .utf8) else {
         throw SecureJsonParseError(message: "Invalid UTF-8 string")
     }
 
-    let obj = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+    // JSONSerialization strips leading U+FEFF from object keys and string values.
+    let obj = foundationValue(try JSONDecoder().decode(JSONValue.self, from: data))
 
     // Ignore null and non-objects
-    guard let dictionary = obj as? [String: Any] else {
-        // Return primitives, arrays, and null as-is
+    guard obj is [String: Any] || obj is [Any] else {
         return obj
     }
 
@@ -76,17 +76,28 @@ public func secureJsonParse(_ text: String) throws -> Any {
     }
 
     // Scan result for proto keys
-    try filter(obj: dictionary)
+    try filter(obj: obj)
     return obj
+}
+
+private func foundationValue(_ value: JSONValue) -> Any {
+    switch value {
+    case .null: NSNull()
+    case .bool(let value): NSNumber(value: value)
+    case .number(let value): NSNumber(value: value)
+    case .string(let value): value
+    case .array(let values): values.map(foundationValue)
+    case .object(let values): values.mapValues(foundationValue)
+    }
 }
 
 /// Recursively filters an object for forbidden prototype properties.
 /// Uses breadth-first search to scan all nested objects.
 ///
-/// - Parameter obj: The object to scan (must be a dictionary)
+/// - Parameter obj: The parsed object or array to scan
 /// - Throws: `SecureJsonParseError` if forbidden properties are found
-private func filter(obj: [String: Any]) throws {
-    var next: [[String: Any]] = [obj]
+private func filter(obj: Any) throws {
+    var next = collectDictionaries(from: obj)
 
     while !next.isEmpty {
         let nodes = next

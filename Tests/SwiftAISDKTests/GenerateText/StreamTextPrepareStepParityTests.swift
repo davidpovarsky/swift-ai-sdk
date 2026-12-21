@@ -66,10 +66,11 @@ struct StreamTextPrepareStepParityTests {
             ],
         ]
 
-        let initialContext: JSONValue = .object(["ctx": .string("initial")])
-        let step0Context: JSONValue = .object(["ctx": .string("step0")])
+        let initialContext: Context = ["ctx": .string("initial")]
+        let step0Context: Context = ["ctx": .string("step0")]
+        let step0ToolContext: Context = ["key": .string("step0")]
 
-        let prepareSnapshots = LockedValue(initial: [(step: Int, context: JSONValue?)]())
+        let prepareSnapshots = LockedValue(initial: [(step: Int, context: Context)]())
 
         let tools: ToolSet = [
             "tool1": Tool(
@@ -77,18 +78,18 @@ struct StreamTextPrepareStepParityTests {
                 inputSchema: FlexibleSchema(jsonSchema(.object([:]))),
                 needsApproval: .never,
                 execute: { _, options in
-                    #expect(options.experimentalContext == step0Context)
+                    #expect(options.context == step0ToolContext)
                     return .value(.string("ok"))
                 }
             )
         ]
 
-        let usage = LanguageModelV3Usage(inputTokens: .init(total: 1), outputTokens: .init(total: 1))
+        let usage = LanguageModelV4Usage(inputTokens: .init(total: 1), outputTokens: .init(total: 1))
 
-        let step0Parts: [LanguageModelV3StreamPart] = [
+        let step0Parts: [LanguageModelV4StreamPart] = [
             .streamStart(warnings: []),
             .responseMetadata(id: "id-0", modelId: "mock-model-id", timestamp: Date(timeIntervalSince1970: 0)),
-            .toolCall(LanguageModelV3ToolCall(
+            .toolCall(LanguageModelV4ToolCall(
                 toolCallId: "call-1",
                 toolName: "tool1",
                 input: #"{}"#
@@ -100,7 +101,7 @@ struct StreamTextPrepareStepParityTests {
             )
         ]
 
-        let step1Parts: [LanguageModelV3StreamPart] = [
+        let step1Parts: [LanguageModelV4StreamPart] = [
             .streamStart(warnings: []),
             .responseMetadata(id: "id-1", modelId: "mock-model-id", timestamp: Date(timeIntervalSince1970: 1)),
             .textStart(id: "t", providerMetadata: nil),
@@ -116,38 +117,37 @@ struct StreamTextPrepareStepParityTests {
         let step0Stream = makeAsyncStream(from: step0Parts)
         let step1Stream = makeAsyncStream(from: step1Parts)
 
-        let model = MockLanguageModelV3(
+        let model = MockLanguageModelV4(
             doStream: .array([
-                LanguageModelV3StreamResult(stream: step0Stream),
-                LanguageModelV3StreamResult(stream: step1Stream),
+                LanguageModelV4StreamResult(stream: step0Stream),
+                LanguageModelV4StreamResult(stream: step1Stream),
             ])
         )
 
-        let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
-            model: .v3(model),
-            prompt: "test",
+        let result = try streamText(
+            model: model,
             tools: tools,
+            prompt: "test",
+            stopWhen: [isStepCount(3)],
             providerOptions: baseProviderOptions,
             prepareStep: { options in
-                prepareSnapshots.withValue { $0.append((step: options.stepNumber, context: options.experimentalContext)) }
+                prepareSnapshots.withValue { $0.append((step: options.stepNumber, context: options.runtimeContext)) }
 
                 if options.stepNumber == 0 {
-                    #expect(options.experimentalContext == initialContext)
                     return PrepareStepResult(
-                        experimentalContext: step0Context,
+                        toolsContext: ["tool1": step0ToolContext],
+                        runtimeContext: step0Context,
                         providerOptions: step0ProviderOptions
                     )
                 }
 
                 if options.stepNumber == 1 {
-                    #expect(options.experimentalContext == step0Context)
                     return PrepareStepResult(providerOptions: step1ProviderOptions)
                 }
 
                 return nil
             },
-            experimentalContext: initialContext,
-            stopWhen: [stepCountIs(3)]
+            runtimeContext: initialContext
         )
 
         _ = try await convertReadableStreamToArray(result.fullStream)
@@ -158,5 +158,6 @@ struct StreamTextPrepareStepParityTests {
 
         let snapshots = prepareSnapshots.withValue { $0 }
         #expect(snapshots.map(\.step) == [0, 1])
+        #expect(snapshots.map(\.context) == [initialContext, step0Context])
     }
 }

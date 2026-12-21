@@ -6,15 +6,18 @@ public struct XAIWebSearchArgs: Sendable, Equatable {
     public var allowedDomains: [String]?
     public var excludedDomains: [String]?
     public var enableImageUnderstanding: Bool?
+    public var enableImageSearch: Bool?
 
     public init(
         allowedDomains: [String]? = nil,
         excludedDomains: [String]? = nil,
-        enableImageUnderstanding: Bool? = nil
+        enableImageUnderstanding: Bool? = nil,
+        enableImageSearch: Bool? = nil
     ) {
         self.allowedDomains = allowedDomains
         self.excludedDomains = excludedDomains
         self.enableImageUnderstanding = enableImageUnderstanding
+        self.enableImageSearch = enableImageSearch
     }
 }
 
@@ -38,7 +41,7 @@ public let xaiWebSearchArgsSchema = FlexibleSchema(
                 }
 
                 func parseStringArray(_ key: String, max: Int) -> Result<[String]?, TypeValidationError> {
-                    guard let raw = dict[key], raw != .null else { return .success(nil) }
+                    guard let raw = dict[key] else { return .success(nil) }
                     guard case .array(let values) = raw else {
                         let error = SchemaValidationIssuesError(vendor: "xai", issues: "\(key) must be an array of strings")
                         return .failure(TypeValidationError.wrap(value: raw, cause: error))
@@ -75,7 +78,7 @@ public let xaiWebSearchArgsSchema = FlexibleSchema(
                 }
 
                 var enableImageUnderstanding: Bool? = nil
-                if let rawEnable = dict["enableImageUnderstanding"], rawEnable != .null {
+                if let rawEnable = dict["enableImageUnderstanding"] {
                     guard case .bool(let bool) = rawEnable else {
                         let error = SchemaValidationIssuesError(vendor: "xai", issues: "enableImageUnderstanding must be a boolean")
                         return .failure(error: TypeValidationError.wrap(value: rawEnable, cause: error))
@@ -83,10 +86,16 @@ public let xaiWebSearchArgsSchema = FlexibleSchema(
                     enableImageUnderstanding = bool
                 }
 
+                var enableImageSearch: Bool?
+                if let raw = dict["enableImageSearch"] {
+                    guard case .bool(let value) = raw else { throw InvalidArgumentError(argument: "enableImageSearch", message: "Expected a boolean") }
+                    enableImageSearch = value
+                }
                 return .success(value: XAIWebSearchArgs(
                     allowedDomains: allowed,
                     excludedDomains: excluded,
-                    enableImageUnderstanding: enableImageUnderstanding
+                    enableImageUnderstanding: enableImageUnderstanding,
+                    enableImageSearch: enableImageSearch
                 ))
             } catch {
                 return .failure(error: TypeValidationError.wrap(value: value, cause: error))
@@ -95,41 +104,36 @@ public let xaiWebSearchArgsSchema = FlexibleSchema(
     )
 )
 
-private let emptyObjectJSONSchema: JSONValue = .object([
-    "type": .string("object"),
-    "additionalProperties": .bool(false),
-    "properties": .object([:])
-])
-
 private let webSearchOutputJSONSchema: JSONValue = .object([
     "type": .string("object"),
-    "required": .array([.string("query"), .string("sources")]),
-    "additionalProperties": .bool(false),
     "properties": .object([
-        "query": .object(["type": .string("string")]),
-        "sources": .object([
-            "type": .string("array"),
-            "items": .object([
-                "type": .string("object"),
-                "required": .array([.string("title"), .string("url"), .string("snippet")]),
-                "additionalProperties": .bool(false),
-                "properties": .object([
-                    "title": .object(["type": .string("string")]),
-                    "url": .object(["type": .string("string")]),
-                    "snippet": .object(["type": .string("string")])
-                ])
-            ])
-        ])
+        "action": .object(["oneOf": .array([
+            .object(["type": .string("object"), "required": .array([.string("type")]), "properties": .object([
+                "type": .object(["const": .string("search")]), "query": .object(["type": .string("string")]),
+                "queries": .object(["type": .string("array"), "items": .object(["type": .string("string")])])
+            ])]),
+            .object(["type": .string("object"), "required": .array([.string("type")]), "properties": .object([
+                "type": .object(["const": .string("openPage")]), "url": .object(["type": .array([.string("string"), .string("null")])])
+            ])]),
+            .object(["type": .string("object"), "required": .array([.string("type")]), "properties": .object([
+                "type": .object(["const": .string("findInPage")]), "url": .object(["type": .array([.string("string"), .string("null")])]),
+                "pattern": .object(["type": .array([.string("string"), .string("null")])])
+            ])])
+        ])]),
+        "sources": .object(["type": .string("array"), "items": .object([
+            "type": .string("object"), "required": .array([.string("type"), .string("url")]),
+            "properties": .object(["type": .object(["const": .string("url")]), "url": .object(["type": .string("string")])])
+        ])])
     ])
 ])
 
-public let xaiWebSearchToolFactory = createProviderToolFactoryWithOutputSchema(
+public let xaiWebSearchToolFactory = createProviderExecutedToolFactory(
     id: "xai.web_search",
     name: "web_search",
-    inputSchema: FlexibleSchema(jsonSchema(emptyObjectJSONSchema)),
+    inputSchema: hostedToolInputSchema,
     outputSchema: FlexibleSchema(jsonSchema(webSearchOutputJSONSchema))
 ) { (args: XAIWebSearchArgs) in
-    var options = ProviderToolFactoryWithOutputSchemaOptions()
+    var options = ProviderExecutedToolFactoryOptions()
 
     var payload: [String: JSONValue] = [:]
     if let allowed = args.allowedDomains {
@@ -142,6 +146,7 @@ public let xaiWebSearchToolFactory = createProviderToolFactoryWithOutputSchema(
         payload["enableImageUnderstanding"] = .bool(enable)
     }
 
+    if let enable = args.enableImageSearch { payload["enableImageSearch"] = .bool(enable) }
     options.args = payload
     return options
 }

@@ -49,6 +49,95 @@ func createMockDownload(_ results: [(url: URL, data: Data, mediaType: String?)]?
 @Suite("ConvertToLanguageModelPrompt")
 struct ConvertToLanguageModelPromptTests {
 
+    // MARK: - File conversion
+
+    private static let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D])
+
+    private func userFile(_ data: DataContentOrURL, mediaType: String) -> ModelMessage {
+        .user(UserModelMessage(content: .parts([.file(FilePart(data: data, mediaType: mediaType))])))
+    }
+
+    private func convertedFiles(
+        _ messages: [ModelMessage],
+        download: DownloadFunction?
+    ) async throws -> [LanguageModelV4FilePart] {
+        let prompt = try await convertToLanguageModelPrompt(
+            prompt: StandardizedPrompt(instructions: nil, messages: messages),
+            supportedUrls: [:],
+            download: download
+        )
+        return prompt.flatMap { message -> [LanguageModelV4FilePart] in
+            switch message {
+            case .user(let content, _):
+                return content.compactMap { if case .file(let file) = $0 { return file } else { return nil } }
+            case .tool(let content, _):
+                return content.flatMap { part -> [LanguageModelV4FilePart] in
+                    guard case .toolResult(let result) = part, case .content(let items) = result.output else { return [] }
+                    return items.compactMap { item in
+                        guard case let .file(data, mediaType, filename, providerOptions) = item else { return nil }
+                        return LanguageModelV4FilePart(data: data, mediaType: mediaType, filename: filename,
+                                                       providerOptions: providerOptions)
+                    }
+                }
+            default:
+                return []
+            }
+        }
+    }
+
+    @Test("a file part's media type is completed from its image bytes and from the download's Content-Type")
+    func filePartMediaTypeIsRefined() async throws {
+        let url = URL(string: "https://example.com/picture")!
+        let files = try await convertedFiles(
+            [
+                userFile(.data(Self.pngBytes), mediaType: "image"),
+                userFile(.data(Self.pngBytes), mediaType: "image/jpeg"),
+                userFile(.url(url), mediaType: "application")
+            ],
+            download: createMockDownload([(url: url, data: Data("%PDF".utf8), mediaType: "application/pdf")])
+        )
+
+        #expect(files.map(\.mediaType) == ["image/png", "image/png", "application/pdf"])
+    }
+
+    @Test("files in tool results are downloaded when the model cannot fetch their URL")
+    func toolResultFilesAreDownloaded() async throws {
+        let url = URL(string: "https://example.com/chart.png")!
+        let messages: [ModelMessage] = [
+            .assistant(AssistantModelMessage(content: .parts([
+                .toolCall(ToolCallPart(toolCallId: "call-1", toolName: "chart", input: [:]))
+            ]))),
+            .tool(ToolModelMessage(content: [.toolResult(ToolResultPart(
+                toolCallId: "call-1",
+                toolName: "chart",
+                output: .content(value: [.file(data: .url(url), mediaType: "image", filename: nil, providerOptions: nil)])
+            ))]))
+        ]
+
+        let files = try await convertedFiles(
+            messages,
+            download: createMockDownload([(url: url, data: Self.pngBytes, mediaType: nil)])
+        )
+
+        #expect(files.map(\.mediaType) == ["image/png"])
+        #expect(files.map(\.data) == [.data(Self.pngBytes)])
+    }
+
+    @Test("a nil download keeps the URL and an empty download is empty data")
+    func downloadResultsAreTakenAsReturned() async throws {
+        let passedThrough = URL(string: "https://example.com/kept.pdf")!
+        let empty = URL(string: "https://example.com/empty.txt")!
+        let files = try await convertedFiles(
+            [
+                userFile(.url(passedThrough), mediaType: "application/pdf"),
+                userFile(.url(empty), mediaType: "text/plain")
+            ],
+            download: createMockDownload([(url: empty, data: Data(), mediaType: "text/plain")])
+        )
+
+        #expect(files.map(\.data) == [.url(passedThrough), .data(Data())])
+    }
+
     // MARK: - User Message - Image Parts
 
     @Test("should download images for user image parts with URLs when model does not support image URLs")
@@ -56,7 +145,7 @@ struct ConvertToLanguageModelPromptTests {
         let imageURL = URL(string: "https://example.com/image.png")!
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -110,7 +199,7 @@ struct ConvertToLanguageModelPromptTests {
         let imageURL = URL(string: "https://example.com/image.png")!
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -163,7 +252,7 @@ struct ConvertToLanguageModelPromptTests {
         let fileURL = URL(string: "https://example.com/document.pdf")!
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -203,7 +292,7 @@ struct ConvertToLanguageModelPromptTests {
         }
 
         #expect(filePart.mediaType == "application/pdf")
-        guard case .url(let url) = filePart.data else {
+        guard case .url(let url, _) = filePart.data else {
             Issue.record("Expected URL")
             return
         }
@@ -215,7 +304,7 @@ struct ConvertToLanguageModelPromptTests {
         let fileURL = URL(string: "https://example.com/document.pdf")!
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -271,7 +360,7 @@ struct ConvertToLanguageModelPromptTests {
         let base64Data = "SGVsbG8sIFdvcmxkIQ==" // "Hello, World!" in base64
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -322,7 +411,7 @@ struct ConvertToLanguageModelPromptTests {
         let uint8Data = Data([72, 101, 108, 108, 111]) // "Hello" in ASCII
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -373,7 +462,7 @@ struct ConvertToLanguageModelPromptTests {
         let base64Data = "SGVsbG8sIFdvcmxkIQ=="
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -415,7 +504,7 @@ struct ConvertToLanguageModelPromptTests {
         let fileURL = URL(string: "https://example.com/document.pdf")!
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -461,7 +550,7 @@ struct ConvertToLanguageModelPromptTests {
     @Test("should combine 2 consecutive tool messages into a single tool message")
     func combinesConsecutiveToolMessages() async throws {
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .assistant(AssistantModelMessage(
                     content: .parts([
@@ -552,7 +641,7 @@ struct ConvertToLanguageModelPromptTests {
         ]
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -595,7 +684,7 @@ struct ConvertToLanguageModelPromptTests {
         let fileURL = URL(string: "https://example.com/document.pdf")!
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -646,7 +735,7 @@ struct ConvertToLanguageModelPromptTests {
         let fileURL = URL(string: "https://example.com/document.pdf")!
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -697,7 +786,7 @@ struct ConvertToLanguageModelPromptTests {
         let fileURL = URL(string: "https://example.com/document.pdf")!
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -753,7 +842,7 @@ struct ConvertToLanguageModelPromptTests {
         let fileURL = URL(string: "https://example.com/document.pdf")!
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -793,7 +882,7 @@ struct ConvertToLanguageModelPromptTests {
         }
 
         #expect(filePart.mediaType == "application/pdf")
-        guard case .url(let url) = filePart.data else {
+        guard case .url(let url, _) = filePart.data else {
             Issue.record("Expected URL")
             return
         }
@@ -805,7 +894,7 @@ struct ConvertToLanguageModelPromptTests {
         let fileURL = URL(string: "https://example.com/document.pdf")!
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -856,7 +945,7 @@ struct ConvertToLanguageModelPromptTests {
         let imageURL = URL(string: "https://example.com/image.jpg")!
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -908,7 +997,7 @@ struct ConvertToLanguageModelPromptTests {
         let fileURL = URL(string: "https://example.com/document.txt")!
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -987,7 +1076,7 @@ struct ConvertToLanguageModelPromptTests {
         }
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -1044,16 +1133,16 @@ struct ConvertToLanguageModelPromptTests {
         #expect(data1 == Data([137, 80, 78, 71, 13, 10, 26, 10, 0]))
         #expect(file1.mediaType == "image/png")
 
-        // Second file could not be downloaded, kept as string URL
+        // Second file was not downloaded, so its URL is passed through
         guard case .file(let file2) = content[1] else {
             Issue.record("Expected file part")
             return
         }
-        guard case .base64(let url2) = file2.data else {
-            Issue.record("Expected base64/string")
+        guard case .url(let url2, _) = file2.data else {
+            Issue.record("Expected URL")
             return
         }
-        #expect(url2 == "http://127.0.0.1:3000/file")
+        #expect(url2.absoluteString == "http://127.0.0.1:3000/file")
         #expect(file2.mediaType == "application/octet-stream")
 
         // Third image downloaded successfully
@@ -1080,7 +1169,7 @@ struct ConvertToLanguageModelPromptTests {
         ])
 
         let prompt = StandardizedPrompt(
-            system: nil,
+            instructions: nil,
             messages: [
                 .user(UserModelMessage(
                     content: .parts([
@@ -1213,7 +1302,7 @@ struct ConvertToLanguageModelMessageTests {
             return
         }
 
-        guard case .url(let url) = filePart.data else {
+        guard case .url(let url, _) = filePart.data else {
             Issue.record("Expected URL")
             return
         }
@@ -1527,7 +1616,7 @@ struct ConvertToLanguageModelMessageTests {
             return
         }
 
-        guard case .url(let url) = filePart.data else {
+        guard case .url(let url, _) = filePart.data else {
             Issue.record("Expected URL")
             return
         }
@@ -2072,7 +2161,7 @@ struct ConvertToLanguageModelMessageTests {
                     toolCallId: "toolCallId",
                     toolName: "toolName",
                     output: .content(value: [
-                        LanguageModelV3ToolResultContentPart.media(data: "dGVzdA==", mediaType: "image/png")
+                        LanguageModelV4ToolResultContentPart.file(data: .base64("dGVzdA=="), mediaType: "image/png", filename: nil, providerOptions: nil)
                     ]),
                     providerOptions: nil
                 ))
@@ -2099,14 +2188,14 @@ struct ConvertToLanguageModelMessageTests {
         #expect(part.toolCallId == "toolCallId")
         #expect(part.toolName == "toolName")
 
-        guard case .content(value: let contentParts, providerOptions: _) = part.output else {
+        guard case .content(value: let contentParts) = part.output else {
             Issue.record("Expected content output")
             return
         }
 
         #expect(contentParts.count == 1)
 
-        guard case .media(data: let data, mediaType: let mediaType) = contentParts[0] else {
+        guard case .file(data: .base64(let data), mediaType: let mediaType, filename: _, providerOptions: _) = contentParts[0] else {
             Issue.record("Expected media content part")
             return
         }

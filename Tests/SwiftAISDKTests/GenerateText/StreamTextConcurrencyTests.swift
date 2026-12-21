@@ -6,7 +6,7 @@ import AISDKProviderUtils
 
 @Suite("StreamText – concurrency & control")
 struct StreamTextConcurrencyTests {
-    private let defaultUsage = LanguageModelV3Usage(inputTokens: .init(total: 1), outputTokens: .init(total: 2))
+    private let defaultUsage = LanguageModelV4Usage(inputTokens: .init(total: 1), outputTokens: .init(total: 2))
 
     actor Flag { private var v = false; func set() { v = true }; func get() -> Bool { v } }
     actor StringCollector {
@@ -26,7 +26,7 @@ struct StreamTextConcurrencyTests {
 
     @Test("two subscribers receive identical deltas")
     func twoSubscribersReceiveIdenticalDeltas() async throws {
-        let parts: [LanguageModelV3StreamPart] = [
+        let parts: [LanguageModelV4StreamPart] = [
             .streamStart(warnings: []),
             .responseMetadata(id: "id-0", modelId: "mock-model", timestamp: Date(timeIntervalSince1970: 0)),
             .textStart(id: "A", providerMetadata: nil),
@@ -35,12 +35,12 @@ struct StreamTextConcurrencyTests {
             .textEnd(id: "A", providerMetadata: nil),
             .finish(finishReason: .stop, usage: defaultUsage, providerMetadata: nil)
         ]
-        let stream = AsyncThrowingStream<LanguageModelV3StreamPart, Error> { c in
+        let stream = AsyncThrowingStream<LanguageModelV4StreamPart, Error> { c in
             for p in parts { c.yield(p) }
             c.finish()
         }
-        let model = MockLanguageModelV3(doStream: .singleValue(LanguageModelV3StreamResult(stream: stream)))
-        let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(model: .v3(model), prompt: "hello")
+        let model = MockLanguageModelV4(doStream: .singleValue(LanguageModelV4StreamResult(stream: stream)))
+        let result = try streamText(model: model, prompt: "hello")
 
         let collector1 = StringCollector()
         let collector2 = StringCollector()
@@ -58,11 +58,12 @@ struct StreamTextConcurrencyTests {
         #expect(snapshot2 == ["X","Y"])
     }
 
-    @Test("stop() emits abort before finish")
-    func stopEmitsAbortBeforeFinish() async throws {
+    @Test("an abort ends the stream with an abort part")
+    func abortEndsStreamWithAbortPart() async throws {
         let yielded = Flag()
+        let aborted = AbortFlag()
         // Build a slow stream to allow stop() to interleave
-        let stream = AsyncThrowingStream<LanguageModelV3StreamPart, Error> { c in
+        let stream = AsyncThrowingStream<LanguageModelV4StreamPart, Error> { c in
             _ = Task {
                 c.yield(.streamStart(warnings: []))
                 c.yield(.responseMetadata(id: "id-0", modelId: "mock-model", timestamp: Date(timeIntervalSince1970: 0)))
@@ -76,21 +77,30 @@ struct StreamTextConcurrencyTests {
                 c.finish()
             }
         }
-        let model = MockLanguageModelV3(doStream: .singleValue(LanguageModelV3StreamResult(stream: stream)))
-        let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
-            model: .v3(model),
-            prompt: "hello"
+        let model = MockLanguageModelV4(doStream: .singleValue(LanguageModelV4StreamResult(stream: stream)))
+        let result = try streamText(
+            model: model,
+            prompt: "hello",
+            settings: CallSettings(abortSignal: { aborted.isSet })
         )
 
-        // Wait until first delta observed from provider, then stop
+        let collected = Task { try await result.collectFullStream() }
         _ = await waitUntil(0.5) { await yielded.get() }
-        result.stop()
+        aborted.set()
 
-        let partsCollected = try await result.collectFullStream()
-        // Ensure .abort appears before .finish
-        let idxAbort = partsCollected.firstIndex { if case .abort = $0 { return true } else { return false } }
-        let idxFinish = partsCollected.firstIndex { if case .finish = $0 { return true } else { return false } }
-        #expect(idxAbort != nil && idxFinish != nil && idxAbort! < idxFinish!)
+        let partsCollected = try await collected.value
+        guard case .abort = partsCollected.last else {
+            Issue.record("Expected the stream to end with an abort part, got \(String(describing: partsCollected.last))")
+            return
+        }
+        #expect(!partsCollected.contains { if case .finish = $0 { return true } else { return false } })
+    }
+
+    final class AbortFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var isSet: Bool { lock.withLock { value } }
+        func set() { lock.withLock { value = true } }
     }
 
     actor EventLog {
@@ -105,17 +115,17 @@ struct StreamTextConcurrencyTests {
 
         // Provider stream emits two toolCalls before .finish — mimics a model
         // requesting parallel tool use in one response
-        let parts: [LanguageModelV3StreamPart] = [
+        let parts: [LanguageModelV4StreamPart] = [
             .streamStart(warnings: []),
             .responseMetadata(id: "step-1", modelId: "mock-model", timestamp: Date(timeIntervalSince1970: 0)),
-            .toolCall(LanguageModelV3ToolCall(
+            .toolCall(LanguageModelV4ToolCall(
                 toolCallId: "call-A",
                 toolName: "slow_tool",
                 input: "{\"id\":\"A\"}",
                 providerExecuted: false,
                 providerMetadata: nil
             )),
-            .toolCall(LanguageModelV3ToolCall(
+            .toolCall(LanguageModelV4ToolCall(
                 toolCallId: "call-B",
                 toolName: "slow_tool",
                 input: "{\"id\":\"B\"}",
@@ -123,18 +133,18 @@ struct StreamTextConcurrencyTests {
                 providerMetadata: nil
             )),
             .finish(
-                finishReason: LanguageModelV3FinishReason(unified: .toolCalls),
+                finishReason: LanguageModelV4FinishReason(unified: .toolCalls),
                 usage: defaultUsage,
                 providerMetadata: nil
             ),
         ]
 
-        let stream = AsyncThrowingStream<LanguageModelV3StreamPart, Error> { c in
+        let stream = AsyncThrowingStream<LanguageModelV4StreamPart, Error> { c in
             for p in parts { c.yield(p) }
             c.finish()
         }
 
-        let model = MockLanguageModelV3(doStream: .singleValue(LanguageModelV3StreamResult(stream: stream)))
+        let model = MockLanguageModelV4(doStream: .singleValue(LanguageModelV4StreamResult(stream: stream)))
 
         let tools: ToolSet = [
             "slow_tool": Tool(
@@ -160,10 +170,10 @@ struct StreamTextConcurrencyTests {
             )
         ]
 
-        let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
-            model: .v3(model),
-            prompt: "hello",
-            tools: tools
+        let result = try streamText(
+            model: model,
+            tools: tools,
+            prompt: "hello"
         )
 
         _ = try await result.collectFullStream()
@@ -182,17 +192,25 @@ struct StreamTextConcurrencyTests {
         )
     }
 
-    @Test("stop() cancels in-flight tool tasks",
-          .timeLimit(.minutes(1)))
-    func stopCancelsInFlightToolTasks() async throws {
-        let toolStarted = Flag()
-        let toolCancelled = Flag()
+    private enum ToolEvent: Sendable {
+        case started, cancelled
+    }
 
-        let stream = AsyncThrowingStream<LanguageModelV3StreamPart, Error> { c in
+    @Test("an abort cancels in-flight tool executions",
+          .timeLimit(.minutes(1)))
+    func abortCancelsInFlightToolExecutions() async throws {
+        let lifecycle = AsyncStream<ToolEvent>.makeStream()
+        let aborted = AbortFlag()
+        defer {
+            aborted.set()
+            lifecycle.continuation.finish()
+        }
+
+        let stream = AsyncThrowingStream<LanguageModelV4StreamPart, Error> { c in
             _ = Task {
                 c.yield(.streamStart(warnings: []))
                 c.yield(.responseMetadata(id: "s1", modelId: "mock-model", timestamp: Date(timeIntervalSince1970: 0)))
-                c.yield(.toolCall(LanguageModelV3ToolCall(
+                c.yield(.toolCall(LanguageModelV4ToolCall(
                     toolCallId: "call-1",
                     toolName: "blocking_tool",
                     input: "{}",
@@ -200,7 +218,7 @@ struct StreamTextConcurrencyTests {
                     providerMetadata: nil
                 )))
                 c.yield(.finish(
-                    finishReason: LanguageModelV3FinishReason(unified: .toolCalls),
+                    finishReason: LanguageModelV4FinishReason(unified: .toolCalls),
                     usage: defaultUsage,
                     providerMetadata: nil
                 ))
@@ -214,35 +232,40 @@ struct StreamTextConcurrencyTests {
                 inputSchema: FlexibleSchema(jsonSchema(.object(["type": .string("object")]))),
                 needsApproval: .never,
                 execute: { _, _ in
-                    await toolStarted.set()
-                    // Sleep for a long time — stop() should cancel this task,
-                    // causing Task.sleep to throw CancellationError
+                    defer { lifecycle.continuation.finish() }
+                    lifecycle.continuation.yield(.started)
                     do {
                         try await Task.sleep(for: .seconds(60))
                     } catch is CancellationError {
-                        await toolCancelled.set()
+                        lifecycle.continuation.yield(.cancelled)
                     }
                     return .value(.null)
                 }
             )
         ]
 
-        let model = MockLanguageModelV3(doStream: .singleValue(LanguageModelV3StreamResult(stream: stream)))
-        let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
-            model: .v3(model),
+        let model = MockLanguageModelV4(doStream: .singleValue(LanguageModelV4StreamResult(stream: stream)))
+        let result = try streamText(
+            model: model,
+            tools: tools,
             prompt: "hello",
-            tools: tools
+            settings: CallSettings(abortSignal: { aborted.isSet })
         )
 
-        // Wait for the tool execute closure to start running
-        let started = await waitUntil(2.0) { await toolStarted.get() }
-        #expect(started, "Tool execute closure should have started")
+        let consumer = Task { try await result.collectFullStream() }
+        defer { consumer.cancel() }
+        var events = lifecycle.stream.makeAsyncIterator()
+        let started = await events.next()
+        try #require(started == .started, "Tool execute closure should have started")
 
-        result.stop()
+        aborted.set()
 
-        // The tool task should be cancelled promptly — if stop() doesn't
-        // cancel in-flight tool tasks, this will hang for ~60 seconds
-        let cancelled = await waitUntil(2.0) { await toolCancelled.get() }
-        #expect(cancelled, "Tool task should be cancelled when stop() is called")
+        let cancelled = await events.next()
+        #expect(cancelled == .cancelled, "Tool task should be cancelled when the call is aborted")
+        let parts = try await consumer.value
+        guard case .abort = parts.last else {
+            Issue.record("Expected the stream to end with an abort part")
+            return
+        }
     }
 }

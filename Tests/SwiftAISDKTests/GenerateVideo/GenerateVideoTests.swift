@@ -12,6 +12,37 @@ import Foundation
 
 @Suite("GenerateVideo Tests", .serialized)
 struct GenerateVideoTests {
+    private struct OperationsVideoModel: VideoModelV4Operations {
+        let provider = "test.video"
+        let modelId = "async-video"
+        let maxVideosPerCall: VideoModelV4MaxVideosPerCall = .value(1)
+        let start: @Sendable (VideoModelV4CallOptions, String?) async throws -> VideoModelV4OperationStartResult
+        let status: @Sendable (VideoModelV4StatusCallOptions) async throws -> VideoModelV4OperationStatusResult
+        func doStart(options: VideoModelV4CallOptions, webhookUrl: String?) async throws -> VideoModelV4OperationStartResult {
+            try await start(options, webhookUrl)
+        }
+        func doStatus(options: VideoModelV4StatusCallOptions) async throws -> VideoModelV4OperationStatusResult {
+            try await status(options)
+        }
+    }
+
+    private struct WebhookVideoModel: VideoModelV4Operations, VideoModelV4WebhookHandler {
+        let operations: OperationsVideoModel
+        var provider: String { operations.provider }
+        var modelId: String { operations.modelId }
+        var maxVideosPerCall: VideoModelV4MaxVideosPerCall { operations.maxVideosPerCall }
+        func doStart(options: VideoModelV4CallOptions, webhookUrl: String?) async throws -> VideoModelV4OperationStartResult {
+            try await operations.doStart(options: options, webhookUrl: webhookUrl)
+        }
+        func doStatus(options: VideoModelV4StatusCallOptions) async throws -> VideoModelV4OperationStatusResult {
+            try await operations.doStatus(options: options)
+        }
+        func handleWebhookOption(webhook: @escaping GenerateVideoWebhookFactory) async throws -> VideoModelV4WebhookRegistration {
+            let endpoint = try await webhook()
+            return .init(webhookUrl: endpoint.url, received: endpoint.received)
+        }
+    }
+
     private let prompt = "a cat walking on a beach"
     private let testDate: Date = {
         var components = DateComponents()
@@ -30,24 +61,24 @@ struct GenerateVideoTests {
     }
 
     private func createMockResponse(
-        videos: [VideoModelV3VideoData],
+        videos: [VideoModelV4VideoData],
         warnings: [VideoGenerationWarning] = [],
         timestamp: Date? = nil,
         modelId: String? = nil,
-        providerMetadata: SharedV3ProviderMetadata? = nil,
+        providerMetadata: SharedV4ProviderMetadata? = nil,
         headers: [String: String]? = nil
-    ) -> VideoModelV3GenerateResult {
-        let defaultMetadata: SharedV3ProviderMetadata = [
+    ) -> VideoModelV4GenerateResult {
+        let defaultMetadata: SharedV4ProviderMetadata = [
             "testProvider": [
                 "videos": .array(Array(repeating: .null, count: videos.count))
             ]
         ]
 
-        return VideoModelV3GenerateResult(
+        return VideoModelV4GenerateResult(
             videos: videos,
-            warnings: warnings.map(convertVideoWarningToV3),
+            warnings: warnings.map(convertVideoWarningToV4),
             providerMetadata: providerMetadata ?? defaultMetadata,
-            response: VideoModelV3ResponseInfo(
+            response: VideoModelV4ResponseInfo(
                 timestamp: timestamp ?? Date(),
                 modelId: modelId ?? "test-model-id",
                 headers: headers ?? [:]
@@ -81,7 +112,7 @@ struct GenerateVideoTests {
         )
     }
 
-    private func convertVideoWarningToV3(_ warning: VideoGenerationWarning) -> SharedV3Warning {
+    private func convertVideoWarningToV4(_ warning: VideoGenerationWarning) -> SharedV4Warning {
         switch warning {
         case let .unsupported(feature, details):
             return .unsupported(feature: feature, details: details)
@@ -100,9 +131,266 @@ struct GenerateVideoTests {
         resetLogWarningsState()
     }
 
+    @Test("video batches can make progress concurrently")
+    func concurrentVideoBatches() async throws {
+        actor Barrier {
+            var arrived = false
+            var waiter: CheckedContinuation<Bool, Never>?
+            func enter() async -> Bool {
+                if arrived { waiter?.resume(returning: true); waiter = nil; return true }
+                arrived = true
+                return await withCheckedContinuation { waiter = $0 }
+            }
+            func expire() { waiter?.resume(returning: false); waiter = nil }
+        }
+        let barrier = Barrier()
+        let deadline = Task {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            if !Task.isCancelled { await barrier.expire() }
+        }
+        defer { deadline.cancel() }
+        let model = MockVideoModelV4(maxVideosPerCall: .value(1)) { _ in
+            let concurrent = await barrier.enter()
+            return .init(videos: [.binary(data: Data([concurrent ? 1 : 0]), mediaType: "video/mp4")], response: .init(timestamp: testDate, modelId: "concurrent"))
+        }
+        let result = try await experimental_generateVideo(model: model, prompt: prompt, n: 2)
+        #expect(result.videos.map(\.data) == [Data([1]), Data([1])])
+    }
+
+    @Test("non-finite polling options are rejected before a billable start", arguments: [
+        ("poll.intervalMs", Double.nan, 1000.0),
+        ("poll.timeoutMs", 0.0, Double.nan),
+        ("poll.intervalMs", Double.infinity, 1000.0),
+        ("poll.timeoutMs", 0.0, Double.infinity)
+    ])
+    func rejectsNonFinitePolling(parameter: String, interval: Double, timeout: Double) async throws {
+        enum StartReached: Error { case unexpected }
+        let model = OperationsVideoModel(
+            start: { _, _ in throw StartReached.unexpected },
+            status: { _ in throw StartReached.unexpected }
+        )
+        do {
+            _ = try await experimental_generateVideo(
+                model: model, prompt: prompt, maxRetries: 0,
+                poll: .init(intervalMs: interval, timeoutMs: timeout)
+            )
+            Issue.record("Expected invalid polling configuration")
+        } catch let error as InvalidArgumentError {
+            #expect(error.parameter == parameter)
+        }
+    }
+
+    @Test("operations-only models retry one idempotent start and poll to completion")
+    func operationsModelPolling() async throws {
+        actor Calls {
+            var keys: [String] = []
+            var statuses = 0
+            func start(_ key: String) -> Int { keys.append(key); return keys.count }
+            func status() -> Int { statuses += 1; return statuses }
+        }
+        let calls = Calls()
+        let response = VideoModelV4ResponseInfo(timestamp: testDate, modelId: "async-video")
+        let model = OperationsVideoModel(
+            start: { options, _ in
+                #expect(options.aspectRatio == "adaptive")
+                let key = options.headers?["idempotency-key"] ?? ""
+                let attempt = await calls.start(key)
+                if attempt == 1 {
+                    throw APICallError(message: "retry", url: "https://example.com/video", requestBodyValues: nil, statusCode: 503, responseHeaders: ["retry-after-ms": "0"])
+                }
+                return .init(operation: .string("operation-1"), providerMetadata: ["test": ["phase": .string("start")]], response: response)
+            },
+            status: { options in
+                #expect(options.operation == .string("operation-1"))
+                if await calls.status() == 1 {
+                    return .pending(warnings: [.other(message: "queued")], providerMetadata: nil, response: response)
+                }
+                return .completed(videos: [.binary(data: Data([1]), mediaType: "video/mp4")], warnings: [], providerMetadata: ["test": ["done": .bool(true)]], response: response)
+            }
+        )
+        let result = try await experimental_generateVideo(
+            model: model, prompt: prompt, aspectRatio: "adaptive", maxRetries: 1,
+            poll: .init(intervalMs: 0, timeoutMs: 1000, delay: { _, _ in })
+        )
+        #expect(result.video.data == Data([1]))
+        #expect(result.providerMetadata["test"] == ["phase": .string("start"), "done": .bool(true)])
+        #expect(result.warnings == [.other(message: "queued")])
+        let keys = await calls.keys
+        #expect(keys.count == 2 && !keys[0].isEmpty && keys[0] == keys[1])
+    }
+
+    @Test("poll deadline bounds a status request that ignores cancellation")
+    func boundsPendingStatusRequest() async throws {
+        let response = VideoModelV4ResponseInfo(timestamp: testDate, modelId: "async-video")
+        let pending = DelayedPromise<VideoModelV4OperationStatusResult>()
+        let model = OperationsVideoModel(
+            start: { _, _ in .init(operation: .string("slow"), response: response) },
+            status: { _ in try await pending.task.value }
+        )
+        let cleanup = Task {
+            try await Task.sleep(nanoseconds: 300_000_000)
+            pending.resolve(.completed(videos: [.binary(data: Data([1]), mediaType: "video/mp4")], warnings: [], providerMetadata: nil, response: response))
+        }
+        defer { cleanup.cancel() }
+        do {
+            _ = try await experimental_generateVideo(
+                model: model, prompt: prompt,
+                poll: .init(intervalMs: 0, timeoutMs: 20, delay: { _, _ in })
+            )
+            Issue.record("Expected the polling deadline to terminate the request")
+        } catch {
+            #expect(error.localizedDescription == "Video generation timed out after 20ms.")
+        }
+        pending.resolve(.pending(warnings: nil, providerMetadata: nil, response: response))
+    }
+
+    @Test("the polling deadline wins over a provider reacting to its abort signal", arguments: [false, true])
+    func deadlineWinsOverProviderReaction(lateSuccess: Bool) async throws {
+        let response = VideoModelV4ResponseInfo(timestamp: testDate, modelId: "async-video")
+        let reacted = DelayedPromise<Void>()
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(1))
+            reacted.reject(CancellationError())
+        }
+        defer { deadline.cancel() }
+        let model = OperationsVideoModel(
+            start: { _, _ in .init(operation: .string("slow"), response: response) },
+            status: { options in
+                while options.abortSignal?() != true { await Task.yield() }
+                reacted.resolve(())
+                if !lateSuccess { throw CancellationError() }
+                return .completed(videos: [.binary(data: Data([1]), mediaType: "video/mp4")],
+                    warnings: [], providerMetadata: nil, response: response)
+            }
+        )
+        do {
+            _ = try await experimental_generateVideo(model: model, prompt: prompt, maxRetries: 0,
+                poll: .init(intervalMs: 0, timeoutMs: 20, delay: { _, _ in }))
+            Issue.record("Expected the polling timeout")
+        } catch {
+            #expect(error.localizedDescription == "Video generation timed out after 20ms.")
+        }
+        try await reacted.task.value
+    }
+
+    @Test("webhooks defer final status until notification and require completion", arguments: [true, false])
+    func webhookNotification(completed: Bool) async throws {
+        let response = VideoModelV4ResponseInfo(timestamp: testDate, modelId: "async-video")
+        let received = DelayedPromise<VideoModelV4OperationWebhook>()
+        let armed = DelayedPromise<Void>()
+        let delivered = LockedBox<Bool>()
+        let timer = AsyncThrowingStream<Void, Error>.makeStream()
+        let timerCancelled = DelayedPromise<Bool>()
+        timer.continuation.onTermination = { reason in
+            if case .cancelled = reason { timerCancelled.resolve(true) }
+            else { timerCancelled.resolve(false) }
+        }
+        let model = WebhookVideoModel(operations: OperationsVideoModel(
+            start: { _, url in
+                #expect(url == "https://example.com/webhook")
+                return .init(operation: .string("webhook-operation"), response: response)
+            },
+            status: { options in
+                #expect(delivered.get() == true)
+                #expect(options.operation == .string("webhook-operation"))
+                if completed {
+                    return .completed(videos: [.binary(data: Data([7]), mediaType: "video/mp4")],
+                        warnings: [], providerMetadata: nil, response: response)
+                }
+                return .pending(warnings: nil, providerMetadata: nil, response: response)
+            }
+        ))
+        let generation = Task {
+            try await experimental_generateVideo(model: model, prompt: prompt, maxRetries: 0,
+                poll: .init(timeoutMs: 1000, delay: { _, _ in
+                    armed.resolve(())
+                    for try await _ in timer.stream {}
+                    try Task.checkCancellation()
+                }), webhook: {
+                    .init(url: "https://example.com/webhook", received: received.task)
+                })
+        }
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(1))
+            generation.cancel()
+            armed.reject(CancellationError())
+            timer.continuation.finish()
+            received.reject(CancellationError())
+        }
+        defer { deadline.cancel(); received.reject(CancellationError()); timer.continuation.finish() }
+        try await armed.task.value
+        delivered.set(true)
+        received.resolve(.init(headers: [:], body: .null))
+        do {
+            let result = try await generation.value
+            #expect(completed)
+            #expect(result.video.data == Data([7]))
+        } catch {
+            #expect(!completed)
+            #expect(error.localizedDescription == "Video generation did not complete after webhook notification.")
+        }
+        #expect(try await timerCancelled.task.value)
+    }
+
+    @Test("webhook timeout ends generation without querying final status")
+    func webhookTimeout() async throws {
+        let response = VideoModelV4ResponseInfo(timestamp: testDate, modelId: "async-video")
+        let received = DelayedPromise<VideoModelV4OperationWebhook>()
+        defer { received.reject(CancellationError()) }
+        let model = WebhookVideoModel(operations: OperationsVideoModel(
+            start: { _, _ in .init(operation: .string("webhook-operation"), response: response) },
+            status: { _ in
+                Issue.record("Final status requested without a webhook notification")
+                throw CancellationError()
+            }
+        ))
+        do {
+            _ = try await experimental_generateVideo(model: model, prompt: prompt, maxRetries: 0,
+                poll: .init(timeoutMs: 20, delay: { _, _ in }),
+                webhook: { .init(url: "https://example.com/webhook", received: received.task) })
+            Issue.record("Expected a webhook timeout")
+        } catch {
+            #expect(error.localizedDescription == "Video generation timed out after 20ms.")
+        }
+    }
+
+    @Test("webhook waits honor task cancellation and caller abort signals", arguments: [true, false])
+    func webhookCancellation(cancelTask: Bool) async throws {
+        let response = VideoModelV4ResponseInfo(timestamp: testDate, modelId: "async-video")
+        let received = DelayedPromise<VideoModelV4OperationWebhook>()
+        let armed = DelayedPromise<Void>()
+        let aborted = LockedBox<Bool>()
+        let model = WebhookVideoModel(operations: OperationsVideoModel(
+            start: { _, _ in .init(operation: .string("webhook-operation"), response: response) },
+            status: { _ in
+                Issue.record("Final status requested after cancelling a webhook wait")
+                throw CancellationError()
+            }
+        ))
+        let generation = Task {
+            try await experimental_generateVideo(model: model, prompt: prompt, maxRetries: 0,
+                abortSignal: { aborted.get() == true },
+                poll: .init(timeoutMs: 1000, delay: { milliseconds, signal in
+                    armed.resolve(())
+                    try await delay(Int(milliseconds), abortSignal: signal)
+                }), webhook: { .init(url: "https://example.com/webhook", received: received.task) })
+        }
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(1))
+            generation.cancel()
+            armed.reject(CancellationError())
+            received.reject(CancellationError())
+        }
+        defer { deadline.cancel(); received.reject(CancellationError()) }
+        try await armed.task.value
+        if cancelTask { generation.cancel() }
+        else { aborted.set(true) }
+        await #expect(throws: CancellationError.self) { _ = try await generation.value }
+    }
+
     @Test("should send args to doGenerate")
     func sendsArgsToDoGenerate() async throws {
-        let optionsBox = SingleValueBox<VideoModelV3CallOptions>()
+        let optionsBox = SingleValueBox<VideoModelV4CallOptions>()
         let abortSignal: @Sendable () -> Bool = { false }
 
         let providerOptions: ProviderOptions = [
@@ -112,7 +400,7 @@ struct GenerateVideoTests {
         ]
 
         _ = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { options in
                     await optionsBox.set(options)
                     return self.createMockResponse(
@@ -244,7 +532,7 @@ struct GenerateVideoTests {
     func resolvesStringVideoModelThroughLegacyGlobalProvider() async throws {
         let provider = customProvider(
             videoModels: [
-                "video-model": MockVideoModelV3(
+                "video-model": MockVideoModelV4(
                     modelId: "resolved-video-model",
                     doGenerate: { _ in
                         self.createMockResponse(
@@ -260,7 +548,7 @@ struct GenerateVideoTests {
 
         let result = try await withGlobalProvider(provider, operation: {
             try await experimental_generateVideo(
-                model: .string("video-model"),
+                model: "video-model",
                 prompt: prompt
             )
         })
@@ -276,7 +564,7 @@ struct GenerateVideoTests {
         ]
 
         let result = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { _ in
                     self.createMockResponse(
                         videos: [
@@ -317,7 +605,7 @@ struct GenerateVideoTests {
             defer { resetWarningHooks() }
 
             _ = try await experimental_generateVideo(
-                model: MockVideoModelV3(
+                model: MockVideoModelV4(
                     doGenerate: { _ in
                         self.createMockResponse(
                             videos: [
@@ -341,7 +629,7 @@ struct GenerateVideoTests {
     @Test("should return generated videos with correct mime types (base64)")
     func returnsVideosWithMediaTypes_base64() async throws {
         let result = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { _ in
                     self.createMockResponse(
                         videos: [
@@ -362,7 +650,7 @@ struct GenerateVideoTests {
     @Test("should return the first video")
     func returnsFirstVideo() async throws {
         let result = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { _ in
                     self.createMockResponse(
                         videos: [
@@ -383,7 +671,7 @@ struct GenerateVideoTests {
         let binaryData = decodeBase64(mp4Base64)
 
         let result = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { _ in
                     self.createMockResponse(
                         videos: [
@@ -409,7 +697,7 @@ struct GenerateVideoTests {
         }
 
         let result = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { _ in
                     self.createMockResponse(
                         videos: [
@@ -439,7 +727,7 @@ struct GenerateVideoTests {
 
         do {
             _ = try await experimental_generateVideo(
-                model: MockVideoModelV3(
+                model: MockVideoModelV4(
                     doGenerate: { _ in
                         self.createMockResponse(
                             videos: [
@@ -468,7 +756,7 @@ struct GenerateVideoTests {
         }
 
         let result = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { _ in
                     self.createMockResponse(
                         videos: [
@@ -486,16 +774,13 @@ struct GenerateVideoTests {
 
     @Test("should generate videos when several calls are required")
     func generatesAcrossMultipleCalls() async throws {
-        let counter = Counter()
 
         let result = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 maxVideosPerCall: .value(2),
                 doGenerate: { options in
-                    let index = await counter.next()
-                    switch index {
-                    case 0:
-                        #expect(options.n == 2)
+                    switch options.n {
+                    case 2:
                         return self.createMockResponse(
                             videos: [
                                 .base64(data: self.mp4Base64, mediaType: "video/mp4"),
@@ -503,7 +788,6 @@ struct GenerateVideoTests {
                             ]
                         )
                     case 1:
-                        #expect(options.n == 1)
                         return self.createMockResponse(
                             videos: [
                                 .base64(data: self.webmBase64, mediaType: "video/webm")
@@ -526,15 +810,13 @@ struct GenerateVideoTests {
     func aggregatesWarningsAcrossCalls() async throws {
         let warning1: VideoGenerationWarning = .other(message: "Warning from call 1")
         let warning2: VideoGenerationWarning = .other(message: "Warning from call 2")
-        let counter = Counter()
 
         let result = try await experimental_generateVideo(
-            model: MockVideoModelV3(
-                maxVideosPerCall: .value(1),
-                doGenerate: { _ in
-                    let index = await counter.next()
-                    switch index {
-                    case 0:
+            model: MockVideoModelV4(
+                maxVideosPerCall: .value(2),
+                doGenerate: { options in
+                    switch options.n {
+                    case 2:
                         return self.createMockResponse(
                             videos: [
                                 .base64(data: self.mp4Base64, mediaType: "video/mp4")
@@ -555,7 +837,7 @@ struct GenerateVideoTests {
                 }
             ),
             prompt: prompt,
-            n: 2
+            n: 3
         )
 
         #expect(result.warnings == [warning1, warning2])
@@ -563,19 +845,16 @@ struct GenerateVideoTests {
 
     @Test("should generate with maxVideosPerCall returned by model")
     func supportsModelMaxVideosPerCallFunction() async throws {
-        let counter = Counter()
         let maxVideosCalls = SingleValueBox<String>()
 
-        let model = MockVideoModelV3(
+        let model = MockVideoModelV4(
             maxVideosPerCall: .function({ modelId in
                 await maxVideosCalls.set(modelId)
                 return 2
             }),
             doGenerate: { options in
-                let index = await counter.next()
-                switch index {
-                case 0:
-                    #expect(options.n == 2)
+                switch options.n {
+                case 2:
                     return self.createMockResponse(
                         videos: [
                             .base64(data: self.mp4Base64, mediaType: "video/mp4"),
@@ -583,7 +862,6 @@ struct GenerateVideoTests {
                         ]
                     )
                 case 1:
-                    #expect(options.n == 1)
                     return self.createMockResponse(
                         videos: [
                             .base64(data: self.webmBase64, mediaType: "video/webm")
@@ -610,7 +888,7 @@ struct GenerateVideoTests {
     func throwsNoVideoGeneratedError() async throws {
         do {
             _ = try await experimental_generateVideo(
-                model: MockVideoModelV3(
+                model: MockVideoModelV4(
                     doGenerate: { _ in
                         self.createMockResponse(
                             videos: [],
@@ -633,7 +911,7 @@ struct GenerateVideoTests {
     func includesHeadersInNoVideoGeneratedError() async throws {
         do {
             _ = try await experimental_generateVideo(
-                model: MockVideoModelV3(
+                model: MockVideoModelV4(
                     doGenerate: { _ in
                         self.createMockResponse(
                             videos: [],
@@ -658,7 +936,7 @@ struct GenerateVideoTests {
         let testHeaders = ["x-test": "value"]
 
         let result = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { _ in
                     self.createMockResponse(
                         videos: [
@@ -690,7 +968,7 @@ struct GenerateVideoTests {
     @Test("should return provider metadata")
     func returnsProviderMetadata() async throws {
         let result = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { _ in
                     self.createMockResponse(
                         videos: [
@@ -723,15 +1001,13 @@ struct GenerateVideoTests {
 
     @Test("should merge provider metadata from multiple calls")
     func mergesProviderMetadata() async throws {
-        let counter = Counter()
 
         let result = try await experimental_generateVideo(
-            model: MockVideoModelV3(
-                maxVideosPerCall: .value(1),
-                doGenerate: { _ in
-                    let index = await counter.next()
-                    switch index {
-                    case 0:
+            model: MockVideoModelV4(
+                maxVideosPerCall: .value(2),
+                doGenerate: { options in
+                    switch options.n {
+                    case 2:
                         return self.createMockResponse(
                             videos: [
                                 .base64(data: self.mp4Base64, mediaType: "video/mp4")
@@ -764,7 +1040,7 @@ struct GenerateVideoTests {
                 }
             ),
             prompt: prompt,
-            n: 2
+            n: 3
         )
 
         #expect(result.providerMetadata == [
@@ -779,15 +1055,13 @@ struct GenerateVideoTests {
 
     @Test("should handle gateway provider metadata")
     func mergesGatewayProviderMetadata() async throws {
-        let counter = Counter()
 
         let result = try await experimental_generateVideo(
-            model: MockVideoModelV3(
-                maxVideosPerCall: .value(1),
-                doGenerate: { _ in
-                    let index = await counter.next()
-                    switch index {
-                    case 0:
+            model: MockVideoModelV4(
+                maxVideosPerCall: .value(2),
+                doGenerate: { options in
+                    switch options.n {
+                    case 2:
                         return self.createMockResponse(
                             videos: [
                                 .base64(data: self.mp4Base64, mediaType: "video/mp4")
@@ -822,7 +1096,7 @@ struct GenerateVideoTests {
                 }
             ),
             prompt: prompt,
-            n: 2
+            n: 3
         )
 
         #expect(result.providerMetadata["gateway"] == [
@@ -838,15 +1112,15 @@ struct GenerateVideoTests {
     @Test("should handle nil providerMetadata")
     func handlesNilProviderMetadata() async throws {
         let result = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { _ in
-                    VideoModelV3GenerateResult(
+                    VideoModelV4GenerateResult(
                         videos: [
                             .base64(data: self.mp4Base64, mediaType: "video/mp4")
                         ],
                         warnings: [],
                         providerMetadata: nil,
-                        response: VideoModelV3ResponseInfo(
+                        response: VideoModelV4ResponseInfo(
                             timestamp: Date(),
                             modelId: "test-model-id",
                             headers: [:]
@@ -862,15 +1136,13 @@ struct GenerateVideoTests {
 
     @Test("should preserve per-call providerMetadata in responses array")
     func preservesPerCallProviderMetadata() async throws {
-        let counter = Counter()
 
         let result = try await experimental_generateVideo(
-            model: MockVideoModelV3(
-                maxVideosPerCall: .value(1),
-                doGenerate: { _ in
-                    let index = await counter.next()
-                    switch index {
-                    case 0:
+            model: MockVideoModelV4(
+                maxVideosPerCall: .value(2),
+                doGenerate: { options in
+                    switch options.n {
+                    case 2:
                         return self.createMockResponse(
                             videos: [
                                 .base64(data: self.mp4Base64, mediaType: "video/mp4")
@@ -905,7 +1177,7 @@ struct GenerateVideoTests {
                 }
             ),
             prompt: prompt,
-            n: 2
+            n: 3
         )
 
         #expect(result.responses.count == 2)
@@ -939,10 +1211,10 @@ struct GenerateVideoTests {
 
     @Test("should handle string prompt")
     func promptNormalization_stringPrompt() async throws {
-        let optionsBox = SingleValueBox<VideoModelV3CallOptions>()
+        let optionsBox = SingleValueBox<VideoModelV4CallOptions>()
 
         _ = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { options in
                     await optionsBox.set(options)
                     return self.createMockResponse(
@@ -962,12 +1234,12 @@ struct GenerateVideoTests {
 
     @Test("should handle object prompt with text and image")
     func promptNormalization_textAndImage() async throws {
-        let optionsBox = SingleValueBox<VideoModelV3CallOptions>()
+        let optionsBox = SingleValueBox<VideoModelV4CallOptions>()
         let pngBase64 =
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg=="
 
         _ = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { options in
                     await optionsBox.set(options)
                     return self.createMockResponse(
@@ -987,10 +1259,10 @@ struct GenerateVideoTests {
 
     @Test("should handle URL image in prompt")
     func promptNormalization_urlImage() async throws {
-        let optionsBox = SingleValueBox<VideoModelV3CallOptions>()
+        let optionsBox = SingleValueBox<VideoModelV4CallOptions>()
 
         _ = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { options in
                     await optionsBox.set(options)
                     return self.createMockResponse(
@@ -1009,13 +1281,13 @@ struct GenerateVideoTests {
 
     @Test("should handle data URL image in prompt")
     func promptNormalization_dataUrlImage() async throws {
-        let optionsBox = SingleValueBox<VideoModelV3CallOptions>()
+        let optionsBox = SingleValueBox<VideoModelV4CallOptions>()
         let pngBase64 =
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg=="
         let dataUrl = "data:image/png;base64,\(pngBase64)"
 
         _ = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { options in
                     await optionsBox.set(options)
                     return self.createMockResponse(
@@ -1035,12 +1307,12 @@ struct GenerateVideoTests {
 
     @Test("should detect image mediaType from raw base64 string via signature detection")
     func promptNormalization_detectMediaTypeFromRawBase64() async throws {
-        let optionsBox = SingleValueBox<VideoModelV3CallOptions>()
+        let optionsBox = SingleValueBox<VideoModelV4CallOptions>()
         let pngBase64 =
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg=="
 
         _ = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { options in
                     await optionsBox.set(options)
                     return self.createMockResponse(
@@ -1060,11 +1332,11 @@ struct GenerateVideoTests {
 
     @Test("should detect image mediaType from Data via signature detection")
     func promptNormalization_detectMediaTypeFromBytes() async throws {
-        let optionsBox = SingleValueBox<VideoModelV3CallOptions>()
+        let optionsBox = SingleValueBox<VideoModelV4CallOptions>()
         let jpegBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46])
 
         _ = try await experimental_generateVideo(
-            model: MockVideoModelV3(
+            model: MockVideoModelV4(
                 doGenerate: { options in
                     await optionsBox.set(options)
                     return self.createMockResponse(
@@ -1102,14 +1374,6 @@ private actor SingleValueBox<Value: Sendable> {
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
         }
-    }
-}
-
-private actor Counter {
-    private var value = 0
-    func next() -> Int {
-        defer { value += 1 }
-        return value
     }
 }
 

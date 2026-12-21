@@ -163,10 +163,6 @@ func testBasicProviderInstance() async throws {
     let modelType = String(describing: type(of: model))
     print("   Created model: \(modelType)")
 
-    // Verify it's a LanguageModelV3 (the actual type returned is OpenAIResponsesLanguageModel)
-    if !(model is any LanguageModelV3) {
-        throw ValidationError.typeMismatch("Expected LanguageModelV3, got \(modelType)")
-    }
 }
 
 func testCustomProviderSettings() async throws {
@@ -184,10 +180,6 @@ func testCustomProviderSettings() async throws {
     let modelType = String(describing: type(of: model))
     print("   Created custom provider and model: \(modelType)")
 
-    // Verify it's a LanguageModelV3
-    if !(model is any LanguageModelV3) {
-        throw ValidationError.typeMismatch("Expected LanguageModelV3, got \(modelType)")
-    }
 }
 
 func testLanguageModelCreation() async throws {
@@ -196,7 +188,6 @@ func testLanguageModelCreation() async throws {
     let model = try openai("gpt-5")
     print("   Created model with ID: gpt-5")
 
-    // Model is guaranteed to be LanguageModelV3
     print("   Type: \(type(of: model))")
 }
 
@@ -209,10 +200,6 @@ func testResponsesAPIModelCreation() async throws {
     let modelType = String(describing: type(of: model))
     print("   Created responses model: \(modelType)")
 
-    // Verify it's a LanguageModelV3
-    if !(model is any LanguageModelV3) {
-        throw ValidationError.typeMismatch("Expected LanguageModelV3, got \(modelType)")
-    }
 }
 
 func testProviderOptionsBasic() async throws {
@@ -283,14 +270,12 @@ func testStreamTextBasic() async throws {
 // MARK: - Embedding Models Tests
 
 func testTextEmbeddingModelCreation() async throws {
-    // From docs: let model = openai.textEmbedding("text-embedding-3-large")
+    // From docs: let model = openai.embedding("text-embedding-3-large")
 
-    let model = openai.textEmbedding("text-embedding-3-large")
+    let model = openai.embedding("text-embedding-3-large")
     let modelType = String(describing: type(of: model))
     print("   Created embedding model: \(modelType)")
 
-    // Type is guaranteed to be EmbeddingModelV3
-    print("   ✓ Model conforms to EmbeddingModelV3")
 }
 
 func testEmbeddingProviderOptions() async throws {
@@ -317,8 +302,6 @@ func testImageModelCreation() async throws {
     let modelType = String(describing: type(of: model))
     print("   Created image model: \(modelType)")
 
-    // Type is guaranteed to be ImageModelV3
-    print("   ✓ Model conforms to ImageModelV3")
 }
 
 // MARK: - Provider-Specific Options Tests
@@ -632,7 +615,6 @@ func testChatModelCreation() async throws {
     let modelType = String(describing: type(of: model))
     print("   Created chat model: \(modelType)")
 
-    print("   ✓ Chat model conforms to LanguageModelV3")
 }
 
 func testChatModelProviderOptions() async throws {
@@ -763,7 +745,6 @@ func testCompletionModelCreation() async throws {
     let modelType = String(describing: type(of: model))
     print("   Created completion model: \(modelType)")
 
-    print("   ✓ Completion model conforms to LanguageModelV3")
 }
 
 func testCompletionModelProviderOptions() async throws {
@@ -795,7 +776,6 @@ func testTranscriptionModelCreation() async throws {
     let modelType = String(describing: type(of: model))
     print("   Created transcription model: \(modelType)")
 
-    print("   ✓ Transcription model conforms to TranscriptionModelV3")
 }
 
 func testTranscriptionModelProviderOptions() async throws {
@@ -825,7 +805,6 @@ func testSpeechModelCreation() async throws {
     let modelType = String(describing: type(of: model))
     print("   Created speech model: \(modelType)")
 
-    print("   ✓ Speech model conforms to SpeechModelV3")
 }
 
 func testSpeechModelProviderOptions() async throws {
@@ -865,14 +844,11 @@ extension String {
 // MARK: - Error Types
 
 enum ValidationError: Error, CustomStringConvertible {
-    case typeMismatch(String)
     case unexpectedValue(String)
     case missingFeature(String)
 
     var description: String {
         switch self {
-        case .typeMismatch(let msg):
-            return "Type mismatch: \(msg)"
         case .unexpectedValue(let msg):
             return "Unexpected value: \(msg)"
         case .missingFeature(let msg):

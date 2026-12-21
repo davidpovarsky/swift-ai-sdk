@@ -59,15 +59,15 @@ struct GenerateTextOpenAIToolApprovalExample: Example {
         let result = try await generateText(
           model: openai("gpt-4.1-mini"),
           tools: ["weather": weatherTool.tool],
-          system: "When a tool execution is not approved by the user, do not retry it. Just say that the tool execution was not approved.",
+          instructions: "When a tool execution is not approved by the user, do not retry it. Just say that the tool execution was not approved.",
           messages: messages,
-          stopWhen: [stepCountIs(5)]
+          stopWhen: [isStepCount(5)]
         )
 
         Logger.section("Assistant")
         for part in result.content {
           switch part {
-          case .text(let text, _):
+          case .text(let text, _, _):
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
               Logger.info(text)
             }
@@ -94,7 +94,7 @@ struct GenerateTextOpenAIToolApprovalExample: Example {
         }
 
         Logger.separator()
-        messages = messages + result.response.messages
+        messages += result.response.messages.asModelMessages()
       } catch {
         Logger.warning("Skipping network call due to error: \(error.localizedDescription)")
         break

@@ -3,6 +3,7 @@ import Testing
 @testable import SwiftAISDK
 import AISDKProvider
 import AISDKProviderUtils
+import OpenAIProvider
 
 private actor UploadFileOptionsCapture {
     private var options: [FilesV4UploadFileCallOptions] = []
@@ -34,44 +35,6 @@ private final class MockFilesAPI: FilesV4 {
     }
 }
 
-private final class MockFilesProvider: ProviderV3, FilesProvider {
-    private let filesAPI: any FilesV4
-
-    init(filesAPI: any FilesV4) {
-        self.filesAPI = filesAPI
-    }
-
-    func files() -> any FilesV4 {
-        filesAPI
-    }
-
-    func languageModel(modelId: String) throws -> any LanguageModelV3 {
-        throw NoSuchModelError(modelId: modelId, modelType: .languageModel)
-    }
-
-    func textEmbeddingModel(modelId: String) throws -> any EmbeddingModelV3<String> {
-        throw NoSuchModelError(modelId: modelId, modelType: .textEmbeddingModel)
-    }
-
-    func imageModel(modelId: String) throws -> any ImageModelV3 {
-        throw NoSuchModelError(modelId: modelId, modelType: .imageModel)
-    }
-}
-
-private final class UnsupportedUploadProvider: ProviderV3 {
-    func languageModel(modelId: String) throws -> any LanguageModelV3 {
-        throw NoSuchModelError(modelId: modelId, modelType: .languageModel)
-    }
-
-    func textEmbeddingModel(modelId: String) throws -> any EmbeddingModelV3<String> {
-        throw NoSuchModelError(modelId: modelId, modelType: .textEmbeddingModel)
-    }
-
-    func imageModel(modelId: String) throws -> any ImageModelV3 {
-        throw NoSuchModelError(modelId: modelId, modelType: .imageModel)
-    }
-}
-
 private final class MockFilesProviderV4: ProviderV4 {
     private let filesAPI: any FilesV4
 
@@ -88,7 +51,7 @@ private final class MockFilesProviderV4: ProviderV4 {
     }
 
     func embeddingModel(modelId: String) throws -> any EmbeddingModelV4 {
-        throw NoSuchModelError(modelId: modelId, modelType: .textEmbeddingModel)
+        throw NoSuchModelError(modelId: modelId, modelType: .embeddingModel)
     }
 
     func imageModel(modelId: String) throws -> any ImageModelV4 {
@@ -102,7 +65,7 @@ private final class UnsupportedUploadProviderV4: ProviderV4 {
     }
 
     func embeddingModel(modelId: String) throws -> any EmbeddingModelV4 {
-        throw NoSuchModelError(modelId: modelId, modelType: .textEmbeddingModel)
+        throw NoSuchModelError(modelId: modelId, modelType: .embeddingModel)
     }
 
     func imageModel(modelId: String) throws -> any ImageModelV4 {
@@ -112,6 +75,41 @@ private final class UnsupportedUploadProviderV4: ProviderV4 {
 
 @Suite("uploadFile")
 struct UploadFileTests {
+    @Test("failed provider resolution cancels an unconsumed upload stream")
+    func rejectedUploadReleasesStream() async throws {
+        let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
+        do {
+            _ = try await uploadFile(api: UnsupportedUploadProviderV4(), data: .stream(stream))
+            Issue.record("Expected unsupported upload provider to fail")
+        } catch {
+            #expect(error.localizedDescription == "The provider does not support file uploads. Make sure it exposes a files() method.")
+        }
+        if case .terminated = continuation.yield(Data([1])) {
+        } else {
+            Issue.record("Failed upload left its input producer active")
+        }
+    }
+
+    @Test("provider byte sizes and retention metadata reach the public result", arguments: [4.5, 1e20])
+    func uploadRetentionMetadata(_ bytes: Double) async throws {
+        let date = Date(timeIntervalSince1970: 1234)
+        let api: any ProviderV4 = try createOpenAIProvider(settings: .init(
+            apiKey: "test-key",
+            fetch: { request in
+                FetchResponse(
+                    body: .data(Data("{\"id\":\"file-1\",\"bytes\":\(bytes),\"created_at\":1234,\"expires_at\":1294}".utf8)),
+                    urlResponse: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                        headerFields: ["Content-Type": "application/json"])!
+                )
+            }
+        ))
+        let result: any UploadFileResult = try await uploadFile(api: api, data: FilesV4UploadFileData.text("data"))
+        #expect(result.byteSize == bytes)
+        #expect(result.providerMetadata?["openai"]?["bytes"] == .number(bytes))
+        #expect(result.createdAt == date)
+        #expect(result.expiresAt == date.addingTimeInterval(60))
+    }
+
     @Test("detects PDF media type when not provided")
     func detectsPDFMediaType() async throws {
         let capture = UploadFileOptionsCapture()
@@ -175,7 +173,7 @@ struct UploadFileTests {
                 filename: "guide.pdf"
             )
         )
-        let provider = MockFilesProvider(filesAPI: api)
+        let provider = MockFilesProviderV4(filesAPI: api)
 
         let result = try await uploadFile(
             api: provider,
@@ -206,7 +204,12 @@ struct UploadFileTests {
         )
 
         #expect(result.providerReference["anthropic"] == "file-v4")
-        #expect(await capture.first()?.data == .text("hello"))
+        let uploadedData = await capture.first()?.data
+        guard case .text(let uploadedText)? = uploadedData else {
+            Issue.record("expected text upload data")
+            return
+        }
+        #expect(uploadedText == "hello")
         #expect(await capture.first()?.mediaType == "text/plain")
     }
 
@@ -230,22 +233,12 @@ struct UploadFileTests {
 
         do {
             _ = try await uploadFile(
-                api: UnsupportedUploadProvider(),
-                data: DataContentOrURL.data(Data([0x01, 0x02]))
-            )
-            Issue.record("Expected unsupported provider to throw")
-        } catch let error as InvalidArgumentError {
-            #expect(error.message == "The provider does not support file uploads. Make sure it exposes a files() method.")
-        }
-
-        do {
-            _ = try await uploadFile(
                 api: UnsupportedUploadProviderV4(),
                 data: DataContentOrURL.data(Data([0x01, 0x02]))
             )
             Issue.record("Expected unsupported V4 provider to throw")
-        } catch let error as InvalidArgumentError {
-            #expect(error.message == "The provider does not support file uploads. Make sure it exposes a files() method.")
+        } catch {
+            #expect(error.localizedDescription == "The provider does not support file uploads. Make sure it exposes a files() method.")
         }
     }
 }

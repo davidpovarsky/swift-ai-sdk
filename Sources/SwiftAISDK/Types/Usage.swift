@@ -70,23 +70,13 @@ public struct LanguageModelUsage: Sendable, Equatable, Codable {
     /// Raw usage information from the provider.
     public let raw: JSONObject?
 
-    /// @deprecated Use `outputTokenDetails.reasoningTokens` instead.
-    @available(*, deprecated, message: "Use outputTokenDetails.reasoningTokens instead.")
-    public let reasoningTokens: Int?
-
-    /// @deprecated Use `inputTokenDetails.cacheReadTokens` instead.
-    @available(*, deprecated, message: "Use inputTokenDetails.cacheReadTokens instead.")
-    public let cachedInputTokens: Int?
-
     public init(
         inputTokens: Int? = nil,
         inputTokenDetails: InputTokenDetails = .init(),
         outputTokens: Int? = nil,
         outputTokenDetails: OutputTokenDetails = .init(),
         totalTokens: Int? = nil,
-        raw: JSONObject? = nil,
-        reasoningTokens: Int? = nil,
-        cachedInputTokens: Int? = nil
+        raw: JSONObject? = nil
     ) {
         self.inputTokens = inputTokens
         self.inputTokenDetails = inputTokenDetails
@@ -94,16 +84,14 @@ public struct LanguageModelUsage: Sendable, Equatable, Codable {
         self.outputTokenDetails = outputTokenDetails
         self.totalTokens = totalTokens
         self.raw = raw
-        self.reasoningTokens = reasoningTokens
-        self.cachedInputTokens = cachedInputTokens
     }
 }
 
 /**
  Represents the number of tokens used in an embedding.
 
- Note: This will be replaced with EmbeddingModelV3Usage in the future
- (as noted in upstream TODO).
+ Usage a provider omits, or reports as a fractional or out-of-range number, is
+ 0 tokens.
  */
 public struct EmbeddingModelUsage: Sendable, Equatable, Codable {
     /// The number of tokens used in the embedding.
@@ -111,6 +99,20 @@ public struct EmbeddingModelUsage: Sendable, Equatable, Codable {
 
     public init(tokens: Int) {
         self.tokens = tokens
+    }
+
+    private enum CodingKeys: String, CodingKey { case tokens }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let tokens = try? container.decodeIfPresent(Int.self, forKey: .tokens) {
+            self.tokens = tokens
+        } else if let number = try? container.decodeIfPresent(Double.self, forKey: .tokens),
+                  let tokens = Int(exactly: number) {
+            self.tokens = tokens
+        } else {
+            self.tokens = 0
+        }
     }
 }
 
@@ -120,36 +122,6 @@ public struct EmbeddingModelUsage: Sendable, Equatable, Codable {
  Type alias for `ImageModelV4Usage` from the Provider package.
  */
 public typealias ImageModelUsage = ImageModelV4Usage
-
-/**
- Convert provider-level usage into AI-level usage.
- */
-public func asLanguageModelUsage(_ usage: LanguageModelV3Usage) -> LanguageModelUsage {
-    let rawObject: JSONObject?
-    if let raw = usage.raw, case .object(let object) = raw {
-        rawObject = object
-    } else {
-        rawObject = nil
-    }
-
-    return LanguageModelUsage(
-        inputTokens: usage.inputTokens.total,
-        inputTokenDetails: .init(
-            noCacheTokens: usage.inputTokens.noCache,
-            cacheReadTokens: usage.inputTokens.cacheRead,
-            cacheWriteTokens: usage.inputTokens.cacheWrite
-        ),
-        outputTokens: usage.outputTokens.total,
-        outputTokenDetails: .init(
-            textTokens: usage.outputTokens.text,
-            reasoningTokens: usage.outputTokens.reasoning
-        ),
-        totalTokens: addTokenCounts(usage.inputTokens.total, usage.outputTokens.total),
-        raw: rawObject,
-        reasoningTokens: usage.outputTokens.reasoning,
-        cachedInputTokens: usage.inputTokens.cacheRead
-    )
-}
 
 /**
  Convert provider-level V4 usage into AI-level usage.
@@ -175,9 +147,7 @@ public func asLanguageModelUsage(_ usage: LanguageModelV4Usage) -> LanguageModel
             reasoningTokens: usage.outputTokens.reasoning
         ),
         totalTokens: addTokenCounts(usage.inputTokens.total, usage.outputTokens.total),
-        raw: rawObject,
-        reasoningTokens: usage.outputTokens.reasoning,
-        cachedInputTokens: usage.inputTokens.cacheRead
+        raw: rawObject
     )
 }
 
@@ -211,9 +181,7 @@ public func addLanguageModelUsage(
             reasoningTokens: addTokenCounts(usage1.outputTokenDetails.reasoningTokens, usage2.outputTokenDetails.reasoningTokens)
         ),
         totalTokens: addTokenCounts(usage1.totalTokens, usage2.totalTokens),
-        raw: nil,
-        reasoningTokens: addTokenCounts(usage1.reasoningTokens, usage2.reasoningTokens),
-        cachedInputTokens: addTokenCounts(usage1.cachedInputTokens, usage2.cachedInputTokens)
+        raw: nil
     )
 }
 

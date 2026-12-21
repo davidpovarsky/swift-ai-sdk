@@ -12,9 +12,9 @@ struct StreamTextOpenAICachedPromptTokensExample: Example {
 
     do {
       let start = Date()
-      let result: DefaultStreamTextResult<JSONValue, JSONValue> = try streamText(
+      let result = try streamText(
         model: openai("gpt-4o-mini"),
-        system: nil,
+        instructions: nil,
         messages: [
           .user(UserModelMessage(content: .text("What book is the following text from?: <text>\(longPrompt)</text>")))
         ],

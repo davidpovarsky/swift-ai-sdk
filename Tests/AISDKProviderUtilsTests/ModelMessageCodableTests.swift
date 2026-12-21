@@ -8,6 +8,14 @@ import AISDKProvider
 @Suite("ModelMessage Codable")
 struct ModelMessageCodableTests {
 
+    @Test func absentApprovalSchemaInputRemainsDistinctFromExplicitNull() throws {
+        let omitted = Data(#"{"approvalId":"a","toolCallId":"c"}"#.utf8)
+        let explicit = Data(#"{"approvalId":"a","toolCallId":"c","inputSchemaInput":null}"#.utf8)
+        let decoder = JSONDecoder()
+        #expect(try decoder.decode(ToolApprovalRequest.self, from: omitted).inputSchemaInput == nil)
+        #expect(try decoder.decode(ToolApprovalRequest.self, from: explicit).inputSchemaInput == .some(.null))
+    }
+
     @Test func originalToolInputRoundTripAndLegacyAbsence() throws {
         let raw = ToolCallRawInput(toolCallId: "c", toolName: "echo", json: "{\"n\":9223372036854775807}")
         let part = ToolCallPart(toolCallId: "c", toolName: "echo", input: .object(["n": .number(9_223_372_036_854_775_807)]), rawInput: raw, dynamic: true)
@@ -144,8 +152,8 @@ struct ModelMessageCodableTests {
                 toolCallId: "call_1",
                 toolName: "screenshot",
                 output: .content(value: [
-                    .text(text: "Screenshot captured"),
-                    .media(data: "iVBOR", mediaType: "image/png"),
+                    .text(text: "Screenshot captured", providerOptions: nil),
+                    .file(data: .base64("iVBOR"), mediaType: "image/png", filename: nil, providerOptions: nil),
                 ])
             )),
         ]))
@@ -170,7 +178,8 @@ struct ModelMessageCodableTests {
             .assistant(AssistantModelMessage(content: .parts([
                 .toolApprovalRequest(ToolApprovalRequest(
                     approvalId: "approval_1",
-                    toolCallId: "call_1"
+                    toolCallId: "call_1",
+                    inputSchemaInput: .null
                 )),
             ]))),
             .tool(ToolModelMessage(content: [

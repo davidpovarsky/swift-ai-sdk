@@ -1,6 +1,7 @@
 import Foundation
 import AISDKProvider
 import AISDKProviderUtils
+import SwiftAISDK
 
 enum ProviderFactory {
     static func makeLanguageModel(
@@ -8,25 +9,21 @@ enum ProviderFactory {
         modelId: String,
         configuration: PlaygroundConfiguration,
         logger: PlaygroundLogger
-    ) throws -> any LanguageModelV3 {
+    ) throws -> LanguageModel {
         switch provider.lowercased() {
         case "gateway":
-            guard let apiKey = configuration.keys.gateway, !apiKey.isEmpty else {
-                throw ContextError.missingAPIKey(provider: "gateway")
-            }
-            let baseURL = configuration.baseURLOverrides["gateway"]
-            return GatewayLanguageModel(
-                modelId: modelId,
-                apiKey: apiKey,
-                baseURL: baseURL
-            )
+            let provider = createGateway(settings: .init(
+                baseURL: configuration.baseURLOverrides["gateway"]?.absoluteString,
+                apiKey: configuration.keys.gateway
+            ))
+            return .model(try provider.languageModel(modelId: modelId))
 
         case "openai":
-            return try OpenAIPlaygroundFactory.makeLanguageModel(
+            return .model(try OpenAIPlaygroundFactory.makeLanguageModel(
                 modelId: modelId,
                 configuration: configuration,
                 logger: logger
-            )
+            ))
 
         default:
             throw ContextError.unsupportedProvider(provider)

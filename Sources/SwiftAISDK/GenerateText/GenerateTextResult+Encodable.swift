@@ -54,11 +54,11 @@ private enum GenerateTextResultJSONEncoder {
         object["providerMetadata"] = encodedProviderMetadata(result.providerMetadata) ?? .null
         object["steps"] = .array(result.steps.enumerated().map { index, step in stepJSON(step, index: index + 1) })
 
-        if let experimental = try? result.experimentalOutput,
-           let experimentalJSON = JSONValueEncoding.jsonValue(from: experimental) {
-            object["experimentalOutput"] = experimentalJSON
+        if let output = try? result.output,
+           let outputJSON = JSONValueEncoding.jsonValue(from: output) {
+            object["output"] = outputJSON
         } else {
-            object["experimentalOutput"] = .null
+            object["output"] = .null
         }
 
         return .object(object)
@@ -94,7 +94,7 @@ private enum GenerateTextResultJSONEncoder {
 
     private static func contentPart(_ part: ContentPart) -> JSONValue {
         switch part {
-        case let .text(text, metadata):
+        case let .text(text, _, metadata):
             return object([
                 "type": .string("text"),
                 "text": .string(text),
@@ -131,6 +131,14 @@ private enum GenerateTextResultJSONEncoder {
             return merge(toolError(error), providerMetadata: metadata)
         case let .toolApprovalRequest(request):
             return toolApprovalRequest(request)
+        case let .toolApprovalResponse(response):
+            return object([
+                "type": .string("tool-approval-response"),
+                "approvalId": .string(response.approvalId),
+                "toolCall": toolCall(response.toolCall),
+                "approved": .bool(response.approved),
+                "reason": response.reason.map(JSONValue.string) ?? .null
+            ])
         }
     }
 
@@ -442,61 +450,8 @@ private enum GenerateTextResultJSONEncoder {
 
     // MARK: - Tool Result Output
 
-    private static func toolResultOutput(_ output: LanguageModelV3ToolResultOutput) -> JSONValue {
-        switch output {
-        case .text(let value, let providerOptions):
-            return object([
-                "type": .string("text"),
-                "value": .string(value),
-                "providerOptions": encodedProviderOptions(providerOptions)
-            ])
-        case .json(let value, let providerOptions):
-            return object([
-                "type": .string("json"),
-                "value": value,
-                "providerOptions": encodedProviderOptions(providerOptions)
-            ])
-        case .executionDenied(let reason, let providerOptions):
-            return object([
-                "type": .string("execution-denied"),
-                "reason": optionalString(reason),
-                "providerOptions": encodedProviderOptions(providerOptions)
-            ])
-        case .errorText(let value, let providerOptions):
-            return object([
-                "type": .string("error-text"),
-                "value": .string(value),
-                "providerOptions": encodedProviderOptions(providerOptions)
-            ])
-        case .errorJson(let value, let providerOptions):
-            return object([
-                "type": .string("error-json"),
-                "value": value,
-                "providerOptions": encodedProviderOptions(providerOptions)
-            ])
-        case .content(let parts, let providerOptions):
-            return object([
-                "type": .string("content"),
-                "value": .array(parts.map(toolResultContentPart)),
-                "providerOptions": encodedProviderOptions(providerOptions)
-            ])
-        }
-    }
-
-    private static func toolResultContentPart(_ part: LanguageModelV3ToolResultContentPart) -> JSONValue {
-        switch part {
-        case .text(let text):
-            return object([
-                "type": .string("text"),
-                "text": .string(text)
-            ])
-        case .media(let data, let mediaType):
-            return object([
-                "type": .string("image-data"),
-                "data": .string(data),
-                "mediaType": .string(mediaType)
-            ])
-        }
+    private static func toolResultOutput(_ output: LanguageModelV4ToolResultOutput) -> JSONValue {
+        JSONValueEncoding.jsonValue(from: output) ?? .null
     }
 
     // MARK: - Misc Helpers
@@ -506,8 +461,15 @@ private enum GenerateTextResultJSONEncoder {
             "inputTokens": optionalInt(usage.inputTokens),
             "outputTokens": optionalInt(usage.outputTokens),
             "totalTokens": optionalInt(usage.totalTokens),
-            "reasoningTokens": optionalInt(usage.reasoningTokens),
-            "cachedInputTokens": optionalInt(usage.cachedInputTokens)
+            "inputTokenDetails": object([
+                "noCacheTokens": optionalInt(usage.inputTokenDetails.noCacheTokens),
+                "cacheReadTokens": optionalInt(usage.inputTokenDetails.cacheReadTokens),
+                "cacheWriteTokens": optionalInt(usage.inputTokenDetails.cacheWriteTokens)
+            ]),
+            "outputTokenDetails": object([
+                "textTokens": optionalInt(usage.outputTokenDetails.textTokens),
+                "reasoningTokens": optionalInt(usage.outputTokenDetails.reasoningTokens)
+            ])
         ])
     }
 

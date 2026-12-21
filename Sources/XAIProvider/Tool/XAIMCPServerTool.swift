@@ -56,7 +56,7 @@ public let xaiMcpServerArgsSchema = FlexibleSchema(
                 }
 
                 func parseOptionalString(_ key: String) -> Result<String?, TypeValidationError> {
-                    guard let raw = dict[key], raw != .null else { return .success(nil) }
+                    guard let raw = dict[key] else { return .success(nil) }
                     guard case .string(let value) = raw else {
                         let error = SchemaValidationIssuesError(vendor: "xai", issues: "\(key) must be a string")
                         return .failure(TypeValidationError.wrap(value: raw, cause: error))
@@ -65,7 +65,7 @@ public let xaiMcpServerArgsSchema = FlexibleSchema(
                 }
 
                 func parseOptionalStringArray(_ key: String) -> Result<[String]?, TypeValidationError> {
-                    guard let raw = dict[key], raw != .null else { return .success(nil) }
+                    guard let raw = dict[key] else { return .success(nil) }
                     guard case .array(let values) = raw else {
                         let error = SchemaValidationIssuesError(vendor: "xai", issues: "\(key) must be an array of strings")
                         return .failure(TypeValidationError.wrap(value: raw, cause: error))
@@ -82,7 +82,7 @@ public let xaiMcpServerArgsSchema = FlexibleSchema(
                 }
 
                 func parseOptionalStringRecord(_ key: String) -> Result<[String: String]?, TypeValidationError> {
-                    guard let raw = dict[key], raw != .null else { return .success(nil) }
+                    guard let raw = dict[key] else { return .success(nil) }
                     guard case .object(let value) = raw else {
                         let error = SchemaValidationIssuesError(vendor: "xai", issues: "\(key) must be an object")
                         return .failure(TypeValidationError.wrap(value: raw, cause: error))
@@ -153,12 +153,6 @@ public let xaiMcpServerArgsSchema = FlexibleSchema(
     )
 )
 
-private let emptyObjectJSONSchema: JSONValue = .object([
-    "type": .string("object"),
-    "additionalProperties": .bool(false),
-    "properties": .object([:])
-])
-
 private let mcpServerOutputJSONSchema: JSONValue = .object([
     "type": .string("object"),
     "required": .array([.string("name"), .string("arguments"), .string("result")]),
@@ -170,13 +164,13 @@ private let mcpServerOutputJSONSchema: JSONValue = .object([
     ])
 ])
 
-public let xaiMcpServerToolFactory = createProviderToolFactoryWithOutputSchema(
+public let xaiMcpServerToolFactory = createProviderExecutedToolFactory(
     id: "xai.mcp",
     name: "mcp",
-    inputSchema: FlexibleSchema(jsonSchema(emptyObjectJSONSchema)),
+    inputSchema: hostedToolInputSchema,
     outputSchema: FlexibleSchema(jsonSchema(mcpServerOutputJSONSchema))
 ) { (args: XAIMCPServerArgs) in
-    var options = ProviderToolFactoryWithOutputSchemaOptions()
+    var options = ProviderExecutedToolFactoryOptions()
 
     var payload: [String: JSONValue] = [
         "serverUrl": .string(args.serverUrl)

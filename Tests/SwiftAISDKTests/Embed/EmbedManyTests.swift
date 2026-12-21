@@ -22,6 +22,45 @@ struct EmbedManyTests {
         "snowy night in the mountains",
     ]
 
+    @Test("UTF-8 byte batches preserve per-value provider options")
+    func utf8BatchesPreserveProviderOptions() async throws {
+        struct BudgetModel: EmbeddingModelV4, EmbeddingModelMaxInputBytesPerCall, EmbeddingModelProviderOptionsTransformer {
+            typealias VALUE = String
+            let provider = "test"
+            let modelId = "byte-budget"
+            var maxEmbeddingsPerCall: Int? { get async throws { nil } }
+            var maxInputBytesPerCall: Int? { get async throws { 4 } }
+            var supportsParallelCalls: Bool { get async throws { true } }
+            func transformProviderOptions(_ options: EmbeddingModelProviderOptionsTransformerOptions) async throws -> SharedV4ProviderOptions? {
+                ["test": ["indices": .array((options.startIndex..<options.endIndex).map { .number(Double($0)) })]]
+            }
+            func doEmbed(options: EmbeddingModelV4CallOptions) async throws -> EmbeddingModelV4Result {
+                guard options.values.reduce(0, { $0 + $1.utf8.count }) <= 4,
+                      case .array(let indices)? = options.providerOptions?["test"]?["indices"] else {
+                    return .init(embeddings: [])
+                }
+                return .init(embeddings: indices.compactMap { value in
+                    guard case .number(let index) = value else { return nil }
+                    return [index]
+                }, usage: .init(tokens: 1))
+            }
+        }
+        let result = try await embedMany(model: BudgetModel(), values: ["é", "é", "a"])
+        #expect(result.embeddings == [[0], [1], [2]])
+        #expect(result.usage.tokens == 2)
+        #expect(result.responses?.count == 2)
+    }
+
+    @Test("embedding count must match every input batch", arguments: [nil, 1] as [Int?])
+    func rejectsMissingBatchEmbeddings(limit: Int?) async throws {
+        let model = TestEmbeddingModelV4(maxEmbeddingsPerCall: limit) { _ in
+            EmbeddingModelV4Result(embeddings: [])
+        }
+        await #expect(throws: InvalidResponseDataError.self) {
+            _ = try await embedMany(model: model, values: ["first", "second"])
+        }
+    }
+
     // MARK: - Parallelisation behaviour
 
     @Test("does not parallelize when model does not support it")
@@ -29,7 +68,7 @@ struct EmbedManyTests {
         let events = EventRecorder()
         let callCounter = CallCounter()
 
-        let model = TestEmbeddingModelV3<String>(
+        let model = TestEmbeddingModelV4(
             supportsParallelCalls: false,
             maxEmbeddingsPerCall: 1
         ) { options in
@@ -40,14 +79,14 @@ struct EmbedManyTests {
 
             let embeddingIndex = testValues.firstIndex(of: options.values[0])!
 
-            return EmbeddingModelV3DoEmbedResult(
+            return EmbeddingModelV4Result(
                 embeddings: [dummyEmbeddings[embeddingIndex]],
-                response: EmbeddingModelV3ResponseInfo()
+                response: EmbeddingModelV4ResponseInfo()
             )
         }
 
         let result = try await embedMany(
-            model: .v3(model),
+            model: model,
             values: testValues
         )
 
@@ -68,7 +107,7 @@ struct EmbedManyTests {
         let events = EventRecorder()
         let callCounter = CallCounter()
 
-        let model = TestEmbeddingModelV3<String>(
+        let model = TestEmbeddingModelV4(
             supportsParallelCalls: true,
             maxEmbeddingsPerCall: 1
         ) { options in
@@ -79,14 +118,14 @@ struct EmbedManyTests {
 
             let embeddingIndex = testValues.firstIndex(of: options.values[0])!
 
-            return EmbeddingModelV3DoEmbedResult(
+            return EmbeddingModelV4Result(
                 embeddings: [dummyEmbeddings[embeddingIndex]],
-                response: EmbeddingModelV3ResponseInfo()
+                response: EmbeddingModelV4ResponseInfo()
             )
         }
 
         let result = try await embedMany(
-            model: .v3(model),
+            model: model,
             values: testValues
         )
 
@@ -105,7 +144,7 @@ struct EmbedManyTests {
         let events = EventRecorder()
         let callCounter = CallCounter()
 
-        let model = TestEmbeddingModelV3<String>(
+        let model = TestEmbeddingModelV4(
             supportsParallelCalls: true,
             maxEmbeddingsPerCall: 1
         ) { options in
@@ -116,14 +155,14 @@ struct EmbedManyTests {
 
             let embeddingIndex = testValues.firstIndex(of: options.values[0])!
 
-            return EmbeddingModelV3DoEmbedResult(
+            return EmbeddingModelV4Result(
                 embeddings: [dummyEmbeddings[embeddingIndex]],
-                response: EmbeddingModelV3ResponseInfo()
+                response: EmbeddingModelV4ResponseInfo()
             )
         }
 
         let result = try await embedMany(
-            model: .v3(model),
+            model: model,
             values: testValues,
             maxParallelCalls: 2
         )
@@ -141,14 +180,14 @@ struct EmbedManyTests {
 
     @Test("result.embeddings populated for single-call path")
     func embeddingsSingleCall() async throws {
-        let model = TestEmbeddingModelV3<String>(
+        let model = TestEmbeddingModelV4(
             maxEmbeddingsPerCall: nil
         ) { _ in
-            EmbeddingModelV3DoEmbedResult(embeddings: dummyEmbeddings)
+            EmbeddingModelV4Result(embeddings: dummyEmbeddings)
         }
 
         let result = try await embedMany(
-            model: .v3(model),
+            model: model,
             values: testValues
         )
 
@@ -157,19 +196,19 @@ struct EmbedManyTests {
 
     @Test("result.embeddings aggregated across multiple calls")
     func embeddingsMultipleCalls() async throws {
-        let model = TestEmbeddingModelV3<String>(
+        let model = TestEmbeddingModelV4(
             supportsParallelCalls: false,
             maxEmbeddingsPerCall: 2
         ) { options in
             if options.values == Array(testValues.prefix(2)) {
-                return EmbeddingModelV3DoEmbedResult(embeddings: Array(dummyEmbeddings.prefix(2)))
+                return EmbeddingModelV4Result(embeddings: Array(dummyEmbeddings.prefix(2)))
             }
             #expect(options.values == Array(testValues.suffix(1)))
-            return EmbeddingModelV3DoEmbedResult(embeddings: Array(dummyEmbeddings.suffix(1)))
+            return EmbeddingModelV4Result(embeddings: Array(dummyEmbeddings.suffix(1)))
         }
 
         let result = try await embedMany(
-            model: .v3(model),
+            model: model,
             values: testValues
         )
 
@@ -180,21 +219,21 @@ struct EmbedManyTests {
     func responsesCollected() async throws {
         let callCounter = CallCounter()
 
-        let model = TestEmbeddingModelV3<String>(
+        let model = TestEmbeddingModelV4(
             supportsParallelCalls: false,
             maxEmbeddingsPerCall: 1
         ) { _ in
             let index = await callCounter.next()
-            return EmbeddingModelV3DoEmbedResult(
+            return EmbeddingModelV4Result(
                 embeddings: [dummyEmbeddings[index]],
-                response: EmbeddingModelV3ResponseInfo(
+                response: EmbeddingModelV4ResponseInfo(
                     body: ["index": index]
                 )
             )
         }
 
         let result = try await embedMany(
-            model: .v3(model),
+            model: model,
             values: testValues
         )
 
@@ -209,12 +248,12 @@ struct EmbedManyTests {
 
     @Test("result.values mirrors input order")
     func resultValuesMatchInput() async throws {
-        let model = TestEmbeddingModelV3<String> { _ in
-            EmbeddingModelV3DoEmbedResult(embeddings: dummyEmbeddings)
+        let model = TestEmbeddingModelV4 { _ in
+            EmbeddingModelV4Result(embeddings: dummyEmbeddings)
         }
 
         let result = try await embedMany(
-            model: .v3(model),
+            model: model,
             values: testValues
         )
 
@@ -225,20 +264,20 @@ struct EmbedManyTests {
     func usageAggregated() async throws {
         let callCounter = CallCounter()
 
-        let model = TestEmbeddingModelV3<String>(
+        let model = TestEmbeddingModelV4(
             supportsParallelCalls: false,
             maxEmbeddingsPerCall: 2
         ) { _ in
             let index = await callCounter.next()
-            return EmbeddingModelV3DoEmbedResult(
+            return EmbeddingModelV4Result(
                 embeddings: index == 0
                     ? Array(dummyEmbeddings.prefix(2)) : Array(dummyEmbeddings.suffix(1)),
-                usage: EmbeddingModelV3Usage(tokens: index == 0 ? 10 : 20)
+                usage: EmbeddingModelV4Usage(tokens: index == 0 ? 10 : 20)
             )
         }
 
         let result = try await embedMany(
-            model: .v3(model),
+            model: model,
             values: testValues
         )
 
@@ -249,16 +288,16 @@ struct EmbedManyTests {
     func headersForwarded() async throws {
         let capturedHeaders = HeadersCapture()
 
-        let model = TestEmbeddingModelV3<String>(
+        let model = TestEmbeddingModelV4(
             maxEmbeddingsPerCall: nil
         ) { options in
             await capturedHeaders.set(options.headers)
-            return EmbeddingModelV3DoEmbedResult(embeddings: dummyEmbeddings)
+            return EmbeddingModelV4Result(embeddings: dummyEmbeddings)
         }
 
         _ =
             try await embedMany(
-                model: .v3(model),
+                model: model,
                 values: testValues,
                 headers: ["custom-request-header": "request-header-value"]
             ) as DefaultEmbedManyResult<String>
@@ -277,16 +316,16 @@ struct EmbedManyTests {
             "aProvider": ["someKey": .string("someValue")]
         ]
 
-        let model = TestEmbeddingModelV3<String>(
+        let model = TestEmbeddingModelV4(
             maxEmbeddingsPerCall: nil
         ) { options in
             #expect(options.providerOptions == expected)
-            return EmbeddingModelV3DoEmbedResult(embeddings: [[1, 2, 3]])
+            return EmbeddingModelV4Result(embeddings: [[1, 2, 3]])
         }
 
         _ =
             try await embedMany(
-                model: .v3(model),
+                model: model,
                 values: ["test-input"],
                 providerOptions: expected
             ) as DefaultEmbedManyResult<String>
@@ -296,7 +335,7 @@ struct EmbedManyTests {
     func providerMetadataMerged() async throws {
         let callCounter = CallCounter()
 
-        let model = TestEmbeddingModelV3<String>(
+        let model = TestEmbeddingModelV4(
             supportsParallelCalls: false,
             maxEmbeddingsPerCall: 1
         ) { _ in
@@ -308,14 +347,14 @@ struct EmbedManyTests {
                 ]
             ]
 
-            return EmbeddingModelV3DoEmbedResult(
+            return EmbeddingModelV4Result(
                 embeddings: [dummyEmbeddings[index]],
                 providerMetadata: metadata
             )
         }
 
         let result = try await embedMany(
-            model: .v3(model),
+            model: model,
             values: testValues
         )
 
@@ -366,7 +405,7 @@ struct EmbedManyTests {
         }
 
         let result = try await embedMany(
-            model: .v4(model),
+            model: model,
             values: testValues
         )
 
@@ -393,13 +432,12 @@ struct EmbedManyTests {
 
         _ =
             try await embedMany(
-                model: .v3(
-                    TestEmbeddingModelV3<String> { _ in
-                        EmbeddingModelV3DoEmbedResult(embeddings: dummyEmbeddings)
-                    }
-                ),
+                model: 
+                    TestEmbeddingModelV4 { _ in
+                        EmbeddingModelV4Result(embeddings: dummyEmbeddings)
+                    },
                 values: testValues,
-                experimentalTelemetry: TelemetrySettings(tracer: tracer)
+                telemetry: TelemetryOptions(isEnabled: false, integrations: [OpenTelemetry(tracer: tracer, embedding: true)])
             ) as DefaultEmbedManyResult<String>
 
         #expect(tracer.spanRecords.isEmpty)
@@ -410,66 +448,44 @@ struct EmbedManyTests {
         let tracer = MockTracer()
         let callCounter = CallCounter()
 
-        let model = TestEmbeddingModelV3<String>(
+        let model = TestEmbeddingModelV4(
             supportsParallelCalls: false,
             maxEmbeddingsPerCall: 2
         ) { _ in
             let index = await callCounter.next()
-            return EmbeddingModelV3DoEmbedResult(
+            return EmbeddingModelV4Result(
                 embeddings: index == 0
                     ? Array(dummyEmbeddings.prefix(2)) : Array(dummyEmbeddings.suffix(1)),
-                usage: EmbeddingModelV3Usage(tokens: index == 0 ? 10 : 20)
+                usage: EmbeddingModelV4Usage(tokens: index == 0 ? 10 : 20)
             )
         }
 
         _ =
             try await embedMany(
-                model: .v3(model),
+                model: model,
                 values: testValues,
-                experimentalTelemetry: TelemetrySettings(
-                    isEnabled: true,
+                telemetry: TelemetryOptions(
                     functionId: "test-function-id",
-                    metadata: [
-                        "test1": .string("value1"),
-                        "test2": .bool(false),
-                    ],
-                    tracer: tracer
+                    integrations: [OpenTelemetry(tracer: tracer, embedding: true)]
                 )
             ) as DefaultEmbedManyResult<String>
 
         let spans = tracer.spanRecords
-        #expect(spans.count == 3)
+        #expect(spans.map(\.name) == Array(repeating: "embeddings test-model", count: 3))
+        #expect(spans.dropFirst().allSatisfy { $0.parentId == spans[0].spanId && $0.ended })
 
         if spans.count >= 3 {
             let outer = spans[0]
-            #expect(outer.name == "ai.embedMany")
-            #expect(outer.attributes["ai.usage.tokens"] == .int(30))
-            #expect(
-                outer.attributes["ai.values"]
-                    == .stringArray(
-                        embedTelemetryJSONStringArray(from: testValues.map { $0 as Any })
-                    )
-            )
+            #expect(outer.attributes["gen_ai.operation.name"] == .string("embeddings"))
+            #expect(outer.attributes["ai.values"] == .stringArray(testValues.map { "\"\($0)\"" }))
 
             let firstInner = spans[1]
-            #expect(firstInner.name == "ai.embedMany.doEmbed")
-            #expect(firstInner.attributes["ai.usage.tokens"] == .int(10))
-            #expect(
-                firstInner.attributes["ai.values"]
-                    == .stringArray(
-                        embedTelemetryJSONStringArray(
-                            from: Array(testValues.prefix(2)).map { $0 as Any })
-                    )
-            )
+            #expect(firstInner.attributes["gen_ai.usage.input_tokens"] == .int(10))
+            #expect(firstInner.attributes["ai.values"] == .stringArray(testValues.prefix(2).map { "\"\($0)\"" }))
 
             let secondInner = spans[2]
-            #expect(secondInner.attributes["ai.usage.tokens"] == .int(20))
-            #expect(
-                secondInner.attributes["ai.values"]
-                    == .stringArray(
-                        embedTelemetryJSONStringArray(from: [testValues[2] as Any])
-                    )
-            )
+            #expect(secondInner.attributes["gen_ai.usage.input_tokens"] == .int(20))
+            #expect(secondInner.attributes["ai.values"] == .stringArray(["\"\(testValues[2])\""]))
         }
     }
 
@@ -479,21 +495,19 @@ struct EmbedManyTests {
 
         _ =
             try await embedMany(
-                model: .v3(
-                    TestEmbeddingModelV3<String>(
+                model: 
+                    TestEmbeddingModelV4(
                         maxEmbeddingsPerCall: nil
                     ) { _ in
-                        EmbeddingModelV3DoEmbedResult(
+                        EmbeddingModelV4Result(
                             embeddings: dummyEmbeddings,
-                            usage: EmbeddingModelV3Usage(tokens: 10)
+                            usage: EmbeddingModelV4Usage(tokens: 10)
                         )
-                    }
-                ),
+                    },
                 values: testValues,
-                experimentalTelemetry: TelemetrySettings(
-                    isEnabled: true,
+                telemetry: TelemetryOptions(
                     functionId: "test-function-id",
-                    tracer: tracer
+                    integrations: [OpenTelemetry(tracer: tracer, embedding: true)]
                 )
             ) as DefaultEmbedManyResult<String>
 
@@ -502,22 +516,14 @@ struct EmbedManyTests {
 
         if spans.count >= 2 {
             let outer = spans[0]
-            #expect(outer.attributes["ai.usage.tokens"] == .int(10))
-            #expect(
-                outer.attributes["ai.values"]
-                    == .stringArray(
-                        embedTelemetryJSONStringArray(from: testValues.map { $0 as Any })
-                    )
-            )
+            #expect(outer.attributes["gen_ai.request.model"] == .string("test-model"))
+            #expect(outer.attributes["ai.values"] == .stringArray(testValues.map { "\"\($0)\"" }))
 
             let inner = spans[1]
-            #expect(
-                inner.attributes["ai.embeddings"]
-                    == .stringArray(
-                        embedTelemetryJSONStringArray(from: dummyEmbeddings.map { $0 as Any })
-                    )
-            )
-            #expect(inner.attributes["ai.usage.tokens"] == .int(10))
+            #expect(inner.attributes["ai.embeddings"] == .stringArray([
+                "[0.1,0.2,0.3]", "[0.4,0.5,0.6]", "[0.7,0.8,0.9]",
+            ]))
+            #expect(inner.attributes["gen_ai.usage.input_tokens"] == .int(10))
         }
     }
 
@@ -527,22 +533,20 @@ struct EmbedManyTests {
 
         _ =
             try await embedMany(
-                model: .v3(
-                    TestEmbeddingModelV3<String>(
+                model: 
+                    TestEmbeddingModelV4(
                         maxEmbeddingsPerCall: nil
                     ) { _ in
-                        EmbeddingModelV3DoEmbedResult(
+                        EmbeddingModelV4Result(
                             embeddings: dummyEmbeddings,
-                            usage: EmbeddingModelV3Usage(tokens: 10)
+                            usage: EmbeddingModelV4Usage(tokens: 10)
                         )
-                    }
-                ),
+                    },
                 values: testValues,
-                experimentalTelemetry: TelemetrySettings(
-                    isEnabled: true,
+                telemetry: TelemetryOptions(
                     recordInputs: false,
                     recordOutputs: false,
-                    tracer: tracer
+                    integrations: [OpenTelemetry(tracer: tracer, embedding: true)]
                 )
             ) as DefaultEmbedManyResult<String>
 
@@ -575,12 +579,12 @@ private actor HeadersCapture {
     }
 }
 
-extension TestEmbeddingModelV3 where Value == String {
+extension TestEmbeddingModelV4 {
     fileprivate convenience init(
         supportsParallelCalls: Bool = true,
         maxEmbeddingsPerCall: Int? = nil,
-        doEmbed: @escaping @Sendable (EmbeddingModelV3DoEmbedOptions<String>) async throws ->
-            EmbeddingModelV3DoEmbedResult
+        doEmbed: @escaping @Sendable (EmbeddingModelV4CallOptions) async throws ->
+            EmbeddingModelV4Result
     ) {
         self.init(
             provider: "test-provider",
